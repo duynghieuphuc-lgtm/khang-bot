@@ -21,6 +21,12 @@ const BACKUPS_DIR = path.join(ROOT, 'backups');
 const DATA_DIR = path.join(ROOT, 'data');
 [SERVERS_DIR, BACKUPS_DIR, DATA_DIR].forEach(d => fs.mkdirSync(d, { recursive: true }));
 
+// ===== CẤU HÌNH NHẬN XU =====
+const SERVER_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 ngày
+const COIN_COOLDOWN_MS = 10 * 1000;             // 10 giây mỗi lần nhặt
+const COIN_PER_CLAIM = 1;                       // mỗi lần 1 xu
+const COIN_MAX_PER_DAY = 10;                    // tối đa 10 xu/ngày
+
 function detectPython() {
   const candidates = process.platform === 'win32'
     ? ['python', 'py', 'python3']
@@ -47,32 +53,27 @@ console.log(`Python: ${PY || '❌ NOT FOUND'} | Node: ${NODE_BIN} | Docker: ${DO
 app.use(express.json({ limit: '100mb' }));
 
 // ============================================================
-//  PING / KEEP-ALIVE (giữ web Render không ngủ)
+//  PING / KEEP-ALIVE
 // ============================================================
 app.get('/api/ping', (req, res) => {
   res.json({
-    ok: true,
-    time: Date.now(),
-    uptime: Math.floor(process.uptime()),
+    ok: true, time: Date.now(), uptime: Math.floor(process.uptime()),
     serversRunning: Array.from(running.keys()).length,
   });
 });
 
 if (process.env.RENDER || process.env.RENDER_EXTERNAL_URL) {
   const SELF_URL = process.env.RENDER_EXTERNAL_URL || `https://khang-bot.onrender.com`;
-  const INTERVAL = 10 * 60 * 1000;
   setInterval(async () => {
     try {
       const r = await fetch(SELF_URL + '/api/ping');
       console.log(`[KEEP-ALIVE] ping -> ${r.status} | ${new Date().toLocaleTimeString()}`);
-    } catch (e) {
-      console.log('[KEEP-ALIVE] lỗi ping:', e.message);
-    }
-  }, INTERVAL);
+    } catch (e) { console.log('[KEEP-ALIVE] lỗi ping:', e.message); }
+  }, 10 * 60 * 1000);
 }
 
 // ============================================================
-//  STORAGE (Users + tokens lưu bền)
+//  STORAGE
 // ============================================================
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
@@ -94,9 +95,12 @@ function saveSessions(s) { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, nul
 
 function hashPw(pw, salt) { return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex'); }
 function makeToken() { return crypto.randomBytes(32).toString('hex'); }
-
-// Load sessions từ file vào Map -> sống sót khi restart Render
 const TOKENS = new Map(Object.entries(loadSessions()));
+
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
 
 function authReq(req, res, next) {
   const t = req.headers['x-auth-token'] || req.query.token;
@@ -113,9 +117,15 @@ app.post('/api/auth/register', (req, res) => {
   const users = loadUsers();
   if (users[username]) return res.status(400).json({ error: 'Tài khoản đã tồn tại' });
   const salt = crypto.randomBytes(8).toString('hex');
-  users[username] = { salt, pw: hashPw(password, salt), coins: 10, lastClaim: null, hostings: [] };
+  users[username] = {
+    salt, pw: hashPw(password, salt),
+    coins: 0,
+    coinsToday: 0,
+    lastCoinAt: 0,
+    lastClaim: null,
+    hostings: []
+  };
   saveUsers(users);
-
   const token = makeToken();
   TOKENS.set(token, username);
   saveSessions(Object.fromEntries(TOKENS));
@@ -137,7 +147,14 @@ app.get('/api/auth/me', authReq, (req, res) => {
   const users = loadUsers();
   const u = users[req.user];
   if (!u) return res.status(401).json({ error: 'no user' });
-  res.json({ username: req.user, coins: u.coins, lastClaim: u.lastClaim, hostings: u.hostings || [] });
+  res.json({
+    username: req.user,
+    coins: u.coins,
+    coinsToday: u.coinsToday || 0,
+    lastCoinAt: u.lastCoinAt || 0,
+    lastClaim: u.lastClaim,
+    hostings: u.hostings || []
+  });
 });
 
 app.post('/api/auth/logout', authReq, (req, res) => {
@@ -146,14 +163,44 @@ app.post('/api/auth/logout', authReq, (req, res) => {
   res.json({ ok: true });
 });
 
+// ===== NHẬN XU: MỖI LẦN 1 XU, ĐỢI 10 GIÂY =====
 app.post('/api/auth/claim', authReq, (req, res) => {
   const users = loadUsers();
   const u = users[req.user];
-  const today = new Date().toISOString().slice(0, 10);
-  if (u.lastClaim === today) return res.status(400).json({ error: 'already' });
-  u.coins += 10; u.lastClaim = today;
+  const today = todayStr();
+  const now = Date.now();
+
+  // Reset ngày mới
+  if (u.lastClaim !== today) {
+    u.lastClaim = today;
+    u.coinsToday = 0;
+  }
+
+  if ((u.coinsToday || 0) >= COIN_MAX_PER_DAY) {
+    return res.status(400).json({ error: 'max_today', message: 'Hôm nay đã nhặt đủ 10 xu. Mai quay lại nhé!' });
+  }
+
+  const waitMs = COIN_COOLDOWN_MS - (now - (u.lastCoinAt || 0));
+  if (waitMs > 0) {
+    return res.status(429).json({
+      error: 'cooldown',
+      waitMs,
+      message: `Đợi ${Math.ceil(waitMs/1000)} giây nữa mới nhặt tiếp!`
+    });
+  }
+
+  u.coins += COIN_PER_CLAIM;
+  u.coinsToday = (u.coinsToday || 0) + COIN_PER_CLAIM;
+  u.lastCoinAt = now;
   saveUsers(users);
-  res.json({ coins: u.coins });
+
+  res.json({
+    coins: u.coins,
+    coinsToday: u.coinsToday,
+    lastCoinAt: u.lastCoinAt,
+    maxToday: COIN_MAX_PER_DAY,
+    cooldownMs: COIN_COOLDOWN_MS
+  });
 });
 
 app.post('/api/auth/save', authReq, (req, res) => {
@@ -456,6 +503,60 @@ app.get('/api/servers/:id/network', authReq, (req, res) => {
 });
 
 // ============================================================
+//  AUTO RENEW / AUTO DELETE SAU 7 NGÀY
+// ============================================================
+function killServerProcess(id) {
+  if (!running.has(id)) return;
+  const r = running.get(id);
+  try {
+    if (r.docker && r.containerId) execSync(`docker stop -t 2 ${r.containerId}`);
+    else if (process.platform === 'win32' && r.proc.pid) execSync(`taskkill /PID ${r.proc.pid} /T /F`, { stdio: 'ignore' });
+    else r.proc.kill('SIGKILL');
+  } catch {}
+  running.delete(id);
+}
+
+function processExpirations() {
+  const users = loadUsers();
+  let changed = false;
+  const now = Date.now();
+
+  for (const uname of Object.keys(users)) {
+    const u = users[uname];
+    if (!Array.isArray(u.hostings)) continue;
+    const keep = [];
+    for (const h of u.hostings) {
+      if (!h.expiresAt) {
+        const created = h.createdAt || now;
+        h.expiresAt = created + SERVER_TTL_MS;
+        changed = true;
+      }
+      if (h.expiresAt <= now) {
+        const cost = h.plan || 10;
+        if (u.coins >= cost) {
+          u.coins -= cost;
+          h.expiresAt = now + SERVER_TTL_MS;
+          changed = true;
+          console.log(`[AUTO-RENEW] ${uname} - ${h.id} tự gia hạn -${cost} xu`);
+        } else {
+          console.log(`[AUTO-DELETE] ${uname} - ${h.id} hết hạn, thiếu xu (${u.coins}/${cost}) => xóa`);
+          killServerProcess(h.id);
+          try { fs.rmSync(path.join(SERVERS_DIR, h.id), { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(path.join(BACKUPS_DIR, h.id), { recursive: true, force: true }); } catch {}
+          changed = true;
+          continue;
+        }
+      }
+      keep.push(h);
+    }
+    u.hostings = keep;
+  }
+  if (changed) saveUsers(users);
+}
+processExpirations();
+setInterval(processExpirations, 30 * 60 * 1000);
+
+// ============================================================
 //  WEBSOCKET
 // ============================================================
 wss.on('connection', (ws, req) => {
@@ -501,7 +602,7 @@ setInterval(() => {
 }, 25000);
 
 // ============================================================
-//  SERVE HTML (GIAO DIỆN MỚI SANG XỊN + LƯU ĐĂNG NHẬP)
+//  SERVE HTML
 // ============================================================
 app.get('/', (req, res) => { res.type('text/html').send(HTML); });
 
@@ -514,254 +615,176 @@ const HTML = `<!DOCTYPE html>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #07090e;
-    --bg2: #0d1117;
-    --card: rgba(22,27,34,0.75);
-    --border: rgba(240,246,252,0.08);
-    --border-hi: rgba(88,166,255,0.35);
-    --text: #e6edf3;
-    --muted: #8b949e;
-    --blue: #58a6ff;
-    --purple: #bc8cff;
-    --green: #3fb950;
-    --red: #f85149;
-    --amber: #fbbf24;
-    --grad: linear-gradient(135deg, #58a6ff 0%, #bc8cff 100%);
+    --bg:#07090e; --bg2:#0d1117; --card:rgba(22,27,34,0.75); --border:rgba(240,246,252,0.08);
+    --border-hi:rgba(88,166,255,0.35); --text:#e6edf3; --muted:#8b949e; --blue:#58a6ff;
+    --purple:#bc8cff; --green:#3fb950; --red:#f85149; --amber:#fbbf24;
+    --grad:linear-gradient(135deg,#58a6ff 0%,#bc8cff 100%);
   }
-  * { margin:0; padding:0; box-sizing:border-box; }
-  html,body { height:100%; }
-  body {
-    font-family:'Inter',system-ui,-apple-system,sans-serif;
-    background:
-      radial-gradient(1000px 600px at 10% -10%, rgba(88,166,255,0.13), transparent 60%),
-      radial-gradient(900px 500px at 110% 10%, rgba(188,140,255,0.12), transparent 60%),
-      var(--bg);
-    color:var(--text); min-height:100vh; font-size:14px; -webkit-font-smoothing:antialiased;
-  }
-  a { color:var(--blue); text-decoration:none; }
-  button {
-    font-family:inherit; background:var(--grad); color:#fff; border:none; padding:10px 18px;
-    border-radius:10px; font-weight:600; cursor:pointer; font-size:13px; transition:.18s;
-    box-shadow:0 4px 14px rgba(88,166,255,0.25);
-  }
-  button:hover { transform:translateY(-1px); filter:brightness(1.08); }
-  button:active { transform:translateY(0); }
-  button:disabled { background:#21262d; color:#6e7681; box-shadow:none; cursor:not-allowed; transform:none; }
-  button.blue { background:linear-gradient(135deg,#1f6feb,#388bfd); }
-  button.red { background:linear-gradient(135deg,#da3633,#f85149); box-shadow:0 4px 14px rgba(248,81,73,0.25); }
-  button.gray { background:#21262d; color:#c9d1d9; box-shadow:none; border:1px solid var(--border); }
-  button.gray:hover { background:#30363d; }
-  input,select {
-    font-family:inherit; background:rgba(13,17,23,0.8); border:1px solid var(--border); color:var(--text);
-    padding:11px 14px; border-radius:10px; outline:none; font-size:13px; transition:.18s; width:100%;
-  }
-  input:focus { border-color:var(--blue); box-shadow:0 0 0 3px rgba(88,166,255,0.15); }
+  *{margin:0;padding:0;box-sizing:border-box;} html,body{height:100%;}
+  body{font-family:'Inter',system-ui,sans-serif;
+    background:radial-gradient(1000px 600px at 10% -10%,rgba(88,166,255,0.13),transparent 60%),
+               radial-gradient(900px 500px at 110% 10%,rgba(188,140,255,0.12),transparent 60%),var(--bg);
+    color:var(--text);min-height:100vh;font-size:14px;-webkit-font-smoothing:antialiased;}
+  a{color:var(--blue);text-decoration:none;}
+  button{font-family:inherit;background:var(--grad);color:#fff;border:none;padding:10px 18px;border-radius:10px;
+    font-weight:600;cursor:pointer;font-size:13px;transition:.18s;box-shadow:0 4px 14px rgba(88,166,255,0.25);}
+  button:hover{transform:translateY(-1px);filter:brightness(1.08);}
+  button:active{transform:translateY(0);}
+  button:disabled{background:#21262d;color:#6e7681;box-shadow:none;cursor:not-allowed;transform:none;}
+  button.blue{background:linear-gradient(135deg,#1f6feb,#388bfd);}
+  button.red{background:linear-gradient(135deg,#da3633,#f85149);box-shadow:0 4px 14px rgba(248,81,73,0.25);}
+  button.gray{background:#21262d;color:#c9d1d9;box-shadow:none;border:1px solid var(--border);}
+  button.gray:hover{background:#30363d;}
+  input,select{font-family:inherit;background:rgba(13,17,23,0.8);border:1px solid var(--border);color:var(--text);
+    padding:11px 14px;border-radius:10px;outline:none;font-size:13px;transition:.18s;width:100%;}
+  input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(88,166,255,0.15);}
 
-  /* AUTH */
-  .auth-screen {
-    min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px;
-  }
-  .auth-card {
-    width:100%; max-width:420px; background:rgba(22,27,34,0.7); backdrop-filter:blur(20px);
-    border:1px solid var(--border); border-radius:20px; padding:38px 34px;
-    box-shadow:0 24px 60px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.04);
-  }
-  .auth-logo {
-    width:52px; height:52px; border-radius:14px; background:var(--grad);
-    display:grid; place-items:center; font-size:24px; margin-bottom:20px;
-    box-shadow:0 8px 24px rgba(88,166,255,0.35);
-  }
-  .auth-card h1 { font-size:23px; font-weight:800; margin-bottom:6px; letter-spacing:-0.5px; }
-  .auth-card p.sub { color:var(--muted); font-size:13px; margin-bottom:26px; }
-  .auth-card input { margin-bottom:13px; padding:13px 15px; }
-  .auth-card button.main { width:100%; padding:13px; font-size:14px; margin-top:6px; }
-  .auth-switch { text-align:center; margin-top:18px; font-size:13px; color:var(--muted); }
-  .auth-switch a { cursor:pointer; font-weight:600; }
+  .auth-screen{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;}
+  .auth-card{width:100%;max-width:420px;background:rgba(22,27,34,0.7);backdrop-filter:blur(20px);
+    border:1px solid var(--border);border-radius:20px;padding:38px 34px;
+    box-shadow:0 24px 60px rgba(0,0,0,0.55),inset 0 1px 0 rgba(255,255,255,0.04);}
+  .auth-logo{width:52px;height:52px;border-radius:14px;background:var(--grad);display:grid;place-items:center;
+    font-size:24px;margin-bottom:20px;box-shadow:0 8px 24px rgba(88,166,255,0.35);}
+  .auth-card h1{font-size:23px;font-weight:800;margin-bottom:6px;letter-spacing:-0.5px;}
+  .auth-card p.sub{color:var(--muted);font-size:13px;margin-bottom:26px;}
+  .auth-card input{margin-bottom:13px;padding:13px 15px;}
+  .auth-card button.main{width:100%;padding:13px;font-size:14px;margin-top:6px;}
+  .auth-switch{text-align:center;margin-top:18px;font-size:13px;color:var(--muted);}
+  .auth-switch a{cursor:pointer;font-weight:600;}
 
-  /* APP LAYOUT */
-  .app { display:flex; min-height:100vh; }
-  .sidebar {
-    width:250px; background:rgba(13,17,23,0.65); backdrop-filter:blur(16px);
-    border-right:1px solid var(--border); padding:22px 14px; display:flex; flex-direction:column;
-    position:sticky; top:0; height:100vh;
-  }
-  .brand {
-    display:flex; align-items:center; gap:11px; padding:0 10px 24px; font-size:17px; font-weight:800;
-    letter-spacing:-0.3px;
-  }
-  .brand-ico {
-    width:32px; height:32px; border-radius:9px; background:var(--grad);
-    display:grid; place-items:center; font-size:15px; box-shadow:0 4px 14px rgba(88,166,255,0.3);
-  }
-  .nav-item {
-    padding:11px 13px; border-radius:10px; cursor:pointer; color:var(--muted);
-    margin-bottom:4px; display:flex; align-items:center; gap:11px; font-size:14px; font-weight:500;
-    transition:.15s;
-  }
-  .nav-item:hover { background:rgba(255,255,255,0.05); color:var(--text); }
-  .nav-item.active {
-    background:linear-gradient(90deg, rgba(88,166,255,0.18), rgba(188,140,255,0.06));
-    color:#fff; border-left:3px solid var(--blue);
-  }
-  .main { flex:1; padding:28px 36px; overflow-y:auto; }
-  .topbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:28px; flex-wrap:wrap; gap:12px; }
-  .topbar h1 { font-size:24px; font-weight:800; letter-spacing:-0.5px; }
-  .user-chip { display:flex; align-items:center; gap:12px; }
-  .coin {
-    background:rgba(251,191,36,0.12); color:var(--amber); padding:8px 14px; border-radius:10px;
-    font-weight:700; font-size:13px; border:1px solid rgba(251,191,36,0.25);
-  }
-  .avatar {
-    width:38px; height:38px; border-radius:11px; background:var(--grad); display:grid; place-items:center;
-    color:#fff; font-weight:700; font-size:15px;
-  }
+  .app{display:flex;min-height:100vh;}
+  .sidebar{width:250px;background:rgba(13,17,23,0.65);backdrop-filter:blur(16px);
+    border-right:1px solid var(--border);padding:22px 14px;display:flex;flex-direction:column;
+    position:sticky;top:0;height:100vh;}
+  .brand{display:flex;align-items:center;gap:11px;padding:0 10px 24px;font-size:17px;font-weight:800;letter-spacing:-0.3px;}
+  .brand-ico{width:32px;height:32px;border-radius:9px;background:var(--grad);display:grid;place-items:center;
+    font-size:15px;box-shadow:0 4px 14px rgba(88,166,255,0.3);}
+  .nav-item{padding:11px 13px;border-radius:10px;cursor:pointer;color:var(--muted);margin-bottom:4px;
+    display:flex;align-items:center;gap:11px;font-size:14px;font-weight:500;transition:.15s;}
+  .nav-item:hover{background:rgba(255,255,255,0.05);color:var(--text);}
+  .nav-item.active{background:linear-gradient(90deg,rgba(88,166,255,0.18),rgba(188,140,255,0.06));
+    color:#fff;border-left:3px solid var(--blue);}
+  .main{flex:1;padding:28px 36px;overflow-y:auto;}
+  .topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px;flex-wrap:wrap;gap:12px;}
+  .topbar h1{font-size:24px;font-weight:800;letter-spacing:-0.5px;}
+  .user-chip{display:flex;align-items:center;gap:12px;}
+  .coin{background:rgba(251,191,36,0.12);color:var(--amber);padding:8px 14px;border-radius:10px;
+    font-weight:700;font-size:13px;border:1px solid rgba(251,191,36,0.25);}
+  .avatar{width:38px;height:38px;border-radius:11px;background:var(--grad);display:grid;place-items:center;
+    color:#fff;font-weight:700;font-size:15px;}
 
-  /* CARDS */
-  .grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
-  @media (max-width:960px){ .grid-2{ grid-template-columns:1fr; } .sidebar{ width:76px; padding:16px 8px; } .brand span, .nav-item span.label { display:none; } .main{ padding:20px; } }
-  .card {
-    background:var(--card); backdrop-filter:blur(14px); border:1px solid var(--border);
-    border-radius:16px; padding:22px; box-shadow:0 8px 28px rgba(0,0,0,0.35);
-  }
-  .card h2 { font-size:16px; font-weight:700; margin-bottom:14px; display:flex; align-items:center; gap:8px; }
-  .muted { color:var(--muted); font-size:13px; }
-  .plan-box {
-    background:rgba(13,17,23,0.7); border:1px solid var(--border); border-radius:14px;
-    padding:18px; margin-bottom:12px; transition:.2s;
-  }
-  .plan-box:hover { border-color:var(--border-hi); transform:translateY(-2px); }
-  .plan-box h3 { font-size:15px; font-weight:700; margin-bottom:6px; }
-  .plan-box .price { color:var(--amber); font-weight:800; font-size:20px; margin:10px 0 12px; }
-  .plan-box button { width:100%; }
+  .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:20px;}
+  @media (max-width:960px){.grid-2{grid-template-columns:1fr;}.sidebar{width:76px;padding:16px 8px;}
+    .brand span,.nav-item span.label{display:none;}.main{padding:20px;}}
+  .card{background:var(--card);backdrop-filter:blur(14px);border:1px solid var(--border);
+    border-radius:16px;padding:22px;box-shadow:0 8px 28px rgba(0,0,0,0.35);}
+  .card h2{font-size:16px;font-weight:700;margin-bottom:14px;display:flex;align-items:center;gap:8px;}
+  .muted{color:var(--muted);font-size:13px;}
+  .plan-box{background:rgba(13,17,23,0.7);border:1px solid var(--border);border-radius:14px;
+    padding:18px;margin-bottom:12px;transition:.2s;}
+  .plan-box:hover{border-color:var(--border-hi);transform:translateY(-2px);}
+  .plan-box h3{font-size:15px;font-weight:700;margin-bottom:6px;}
+  .plan-box .price{color:var(--amber);font-weight:800;font-size:20px;margin:10px 0 12px;}
+  .plan-box button{width:100%;}
 
-  /* SERVER CARD */
-  .srv-card {
-    background:rgba(13,17,23,0.65); border:1px solid var(--border); border-radius:14px;
-    padding:18px 20px; margin-bottom:12px; cursor:pointer; transition:.2s;
-  }
-  .srv-card:hover { border-color:var(--border-hi); transform:translateY(-1px); box-shadow:0 8px 24px rgba(88,166,255,0.1); }
-  .srv-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; }
-  .srv-name { font-weight:700; font-size:15px; display:flex; align-items:center; gap:8px; }
-  .badge {
-    font-size:11px; padding:3px 10px; border-radius:20px; font-weight:700; letter-spacing:0.3px;
-  }
-  .badge.on { background:rgba(63,185,80,0.15); color:var(--green); border:1px solid rgba(63,185,80,0.35); }
-  .badge.off { background:rgba(139,148,158,0.12); color:var(--muted); border:1px solid var(--border); }
-  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; margin-right:7px; }
-  .dot.on { background:var(--green); box-shadow:0 0 8px var(--green); animation:pulse 1.8s infinite; }
-  .dot.off { background:#484f58; }
-  @keyframes pulse { 0%,100%{ opacity:1; } 50%{ opacity:.45; } }
-  .srv-meta { color:var(--muted); font-size:12px; }
+  .srv-card{background:rgba(13,17,23,0.65);border:1px solid var(--border);border-radius:14px;
+    padding:18px 20px;margin-bottom:12px;cursor:pointer;transition:.2s;}
+  .srv-card:hover{border-color:var(--border-hi);transform:translateY(-1px);box-shadow:0 8px 24px rgba(88,166,255,0.1);}
+  .srv-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
+  .srv-name{font-weight:700;font-size:15px;display:flex;align-items:center;gap:8px;}
+  .badge{font-size:11px;padding:3px 10px;border-radius:20px;font-weight:700;letter-spacing:0.3px;}
+  .badge.on{background:rgba(63,185,80,0.15);color:var(--green);border:1px solid rgba(63,185,80,0.35);}
+  .badge.off{background:rgba(139,148,158,0.12);color:var(--muted);border:1px solid var(--border);}
+  .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:7px;}
+  .dot.on{background:var(--green);box-shadow:0 0 8px var(--green);animation:pulse 1.8s infinite;}
+  .dot.off{background:#484f58;}
+  @keyframes pulse{0%,100%{opacity:1;}50%{opacity:.45;}}
+  .srv-meta{color:var(--muted);font-size:12px;}
+  .srv-expiry{margin-top:8px;font-size:12px;padding:6px 10px;border-radius:8px;background:rgba(88,166,255,0.08);
+    color:var(--blue);border:1px solid rgba(88,166,255,0.18);display:inline-block;}
+  .srv-expiry.warn{background:rgba(251,191,36,0.1);color:var(--amber);border-color:rgba(251,191,36,0.25);}
+  .srv-expiry.danger{background:rgba(248,81,73,0.1);color:var(--red);border-color:rgba(248,81,73,0.3);}
 
-  /* MODAL */
-  .modal {
-    position:fixed; inset:0; background:rgba(0,0,0,0.75); backdrop-filter:blur(6px);
-    display:none; justify-content:center; align-items:center; z-index:1000; padding:12px;
-  }
-  .modal.show { display:flex; }
-  .modal-box {
-    background:#0d1117; border:1px solid var(--border); border-radius:18px;
-    width:100%; max-width:1160px; height:90vh; display:flex; flex-direction:column; overflow:hidden;
-    box-shadow:0 30px 80px rgba(0,0,0,0.7);
-  }
-  .modal-header {
-    padding:18px 22px; border-bottom:1px solid var(--border);
-    display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;
-    background:rgba(22,27,34,0.6);
-  }
-  .modal-header h2 { font-size:18px; font-weight:700; }
-  .modal-header p { color:var(--muted); font-size:12px; margin-top:2px; }
-  .tabs {
-    display:flex; background:#010409; border-bottom:1px solid var(--border);
-    overflow-x:auto; padding:0 14px; gap:2px;
-  }
-  .tab {
-    padding:13px 18px; cursor:pointer; color:var(--muted); font-size:13px; font-weight:500;
-    border-bottom:2px solid transparent; white-space:nowrap; transition:.15s;
-  }
-  .tab.active { color:#fff; border-bottom-color:var(--purple); }
-  .tab:hover:not(.active){ color:var(--text); }
-  .modal-body { flex:1; overflow-y:auto; background:#010409; position:relative; }
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,0.75);backdrop-filter:blur(6px);display:none;
+    justify-content:center;align-items:center;z-index:1000;padding:12px;}
+  .modal.show{display:flex;}
+  .modal-box{background:#0d1117;border:1px solid var(--border);border-radius:18px;width:100%;max-width:1160px;
+    height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,0.7);}
+  .modal-header{padding:18px 22px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;
+    align-items:center;flex-wrap:wrap;gap:10px;background:rgba(22,27,34,0.6);}
+  .modal-header h2{font-size:18px;font-weight:700;}
+  .modal-header p{color:var(--muted);font-size:12px;margin-top:2px;}
+  .tabs{display:flex;background:#010409;border-bottom:1px solid var(--border);overflow-x:auto;padding:0 14px;gap:2px;}
+  .tab{padding:13px 18px;cursor:pointer;color:var(--muted);font-size:13px;font-weight:500;
+    border-bottom:2px solid transparent;white-space:nowrap;transition:.15s;}
+  .tab.active{color:#fff;border-bottom-color:var(--purple);}
+  .tab:hover:not(.active){color:var(--text);}
+  .modal-body{flex:1;overflow-y:auto;background:#010409;position:relative;}
 
-  /* CONSOLE */
-  .console-wrap { display:flex; flex-direction:column; height:100%; padding:18px; gap:14px; }
-  .terminal {
-    flex:1; background:#05080c; border-radius:12px; padding:16px;
-    font-family:'JetBrains Mono','Consolas',monospace; font-size:13px; color:#e6edf3;
-    overflow-y:auto; line-height:1.65; border:1px solid var(--border); min-height:220px;
-  }
-  .terminal .t { color:#6e7681; }
-  .terminal .o { color:#e6edf3; }
-  .terminal .e { color:#f85149; }
-  .terminal .s { color:#58a6ff; }
-  .console-input { display:flex; background:#05080c; border:1px solid var(--border); border-radius:12px; overflow:hidden; }
-  .console-input span { padding:12px 16px; color:#6e7681; font-family:'JetBrains Mono',monospace; }
-  .console-input input { flex:1; background:transparent; border:none; color:#fff; padding:12px; font-family:'JetBrains Mono',monospace; font-size:13px; outline:none; }
-  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; }
-  @media (max-width:768px){ .stats{ grid-template-columns:repeat(2,1fr); } }
-  .stat { background:rgba(22,27,34,0.7); border:1px solid var(--border); border-radius:12px; padding:14px; }
-  .stat .lbl { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:0.6px; font-weight:600; }
-  .stat .val { color:#fff; font-weight:700; font-size:15px; margin-top:5px; }
+  .console-wrap{display:flex;flex-direction:column;height:100%;padding:18px;gap:14px;}
+  .terminal{flex:1;background:#05080c;border-radius:12px;padding:16px;font-family:'JetBrains Mono','Consolas',monospace;
+    font-size:13px;color:#e6edf3;overflow-y:auto;line-height:1.65;border:1px solid var(--border);min-height:220px;}
+  .terminal .t{color:#6e7681;} .terminal .o{color:#e6edf3;} .terminal .e{color:#f85149;} .terminal .s{color:#58a6ff;}
+  .console-input{display:flex;background:#05080c;border:1px solid var(--border);border-radius:12px;overflow:hidden;}
+  .console-input span{padding:12px 16px;color:#6e7681;font-family:'JetBrains Mono',monospace;}
+  .console-input input{flex:1;background:transparent;border:none;color:#fff;padding:12px;
+    font-family:'JetBrains Mono',monospace;font-size:13px;outline:none;}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;}
+  @media (max-width:768px){.stats{grid-template-columns:repeat(2,1fr);}}
+  .stat{background:rgba(22,27,34,0.7);border:1px solid var(--border);border-radius:12px;padding:14px;}
+  .stat .lbl{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:0.6px;font-weight:600;}
+  .stat .val{color:#fff;font-weight:700;font-size:15px;margin-top:5px;}
 
-  /* FILES */
-  .files-wrap { padding:18px; display:flex; flex-direction:column; height:100%; position:relative; }
-  .toolbar { display:flex; gap:10px; margin-bottom:16px; flex-wrap:wrap; }
-  .toolbar button { flex:1; padding:11px; min-width:120px; }
-  .file-table { width:100%; border-collapse:collapse; background:rgba(22,27,34,0.6); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
-  .file-table th, .file-table td { padding:12px 16px; text-align:left; border-bottom:1px solid var(--border); font-size:13px; }
-  .file-table th { background:rgba(1,4,9,0.8); color:var(--muted); font-weight:600; font-size:12px; }
-  .file-table tr:last-child td { border-bottom:none; }
-  .file-table tr:hover { background:rgba(88,166,255,0.06); }
-  .file-link { color:var(--text); cursor:pointer; font-weight:500; }
-  .file-link:hover { color:var(--blue); }
-  .file-menu-btn { cursor:pointer; color:var(--muted); font-weight:800; letter-spacing:2px; padding:4px 10px; border-radius:6px; display:inline-block; }
-  .file-menu-btn:hover { color:#fff; background:#21262d; }
+  .files-wrap{padding:18px;display:flex;flex-direction:column;height:100%;position:relative;}
+  .toolbar{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;}
+  .toolbar button{flex:1;padding:11px;min-width:120px;}
+  .file-table{width:100%;border-collapse:collapse;background:rgba(22,27,34,0.6);border:1px solid var(--border);
+    border-radius:12px;overflow:hidden;}
+  .file-table th,.file-table td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:13px;}
+  .file-table th{background:rgba(1,4,9,0.8);color:var(--muted);font-weight:600;font-size:12px;}
+  .file-table tr:last-child td{border-bottom:none;}
+  .file-table tr:hover{background:rgba(88,166,255,0.06);}
+  .file-link{color:var(--text);cursor:pointer;font-weight:500;}
+  .file-link:hover{color:var(--blue);}
+  .file-menu-btn{cursor:pointer;color:var(--muted);font-weight:800;letter-spacing:2px;padding:4px 10px;
+    border-radius:6px;display:inline-block;}
+  .file-menu-btn:hover{color:#fff;background:#21262d;}
 
-  .dropdown {
-    position:fixed; background:#161b22; border:1px solid #30363d; border-radius:10px;
-    box-shadow:0 16px 40px rgba(0,0,0,0.7); z-index:9999; display:none; flex-direction:column;
-    min-width:130px; padding:5px 0; overflow:hidden;
-  }
-  .dropdown.show { display:flex; }
-  .dropdown button {
-    background:transparent; color:#c9d1d9; text-align:left; padding:9px 15px; border-radius:0;
-    font-weight:500; font-size:13px; width:100%; box-shadow:none;
-  }
-  .dropdown button:hover { background:#21262d; color:#fff; transform:none; }
-  .dropdown button.del { color:var(--red); }
-  .dropdown button.del:hover { background:rgba(248,81,73,0.12); }
+  .dropdown{position:fixed;background:#161b22;border:1px solid #30363d;border-radius:10px;
+    box-shadow:0 16px 40px rgba(0,0,0,0.7);z-index:9999;display:none;flex-direction:column;min-width:130px;
+    padding:5px 0;overflow:hidden;}
+  .dropdown.show{display:flex;}
+  .dropdown button{background:transparent;color:#c9d1d9;text-align:left;padding:9px 15px;border-radius:0;
+    font-weight:500;font-size:13px;width:100%;box-shadow:none;}
+  .dropdown button:hover{background:#21262d;color:#fff;transform:none;}
+  .dropdown button.del{color:var(--red);}
+  .dropdown button.del:hover{background:rgba(248,81,73,0.12);}
 
-  .editor-full { position:absolute; inset:0; background:#010409; display:none; flex-direction:column; z-index:50; }
-  .editor-full.show { display:flex; }
-  .editor-bar {
-    padding:14px 18px; background:#161b22; border-bottom:1px solid var(--border);
-    display:flex; justify-content:space-between; align-items:center;
-  }
-  .editor-bar span { font-weight:700; }
-  textarea.code {
-    flex:1; background:#05080c; color:#e6edf3; border:none; padding:18px;
-    font-family:'JetBrains Mono',monospace; font-size:14px; resize:none; outline:none; line-height:1.6;
-  }
+  .editor-full{position:absolute;inset:0;background:#010409;display:none;flex-direction:column;z-index:50;}
+  .editor-full.show{display:flex;}
+  .editor-bar{padding:14px 18px;background:#161b22;border-bottom:1px solid var(--border);
+    display:flex;justify-content:space-between;align-items:center;}
+  .editor-bar span{font-weight:700;}
+  textarea.code{flex:1;background:#05080c;color:#e6edf3;border:none;padding:18px;
+    font-family:'JetBrains Mono',monospace;font-size:14px;resize:none;outline:none;line-height:1.6;}
 
-  .placeholder { padding:50px 20px; text-align:center; color:var(--muted); }
-  .placeholder h3 { color:#fff; margin-bottom:10px; font-size:17px; }
-  .placeholder .box { background:rgba(22,27,34,0.7); border:1px solid var(--border); border-radius:14px; padding:20px; margin:16px auto; max-width:520px; text-align:left; }
+  .placeholder{padding:50px 20px;text-align:center;color:var(--muted);}
+  .placeholder h3{color:#fff;margin-bottom:10px;font-size:17px;}
+  .placeholder .box{background:rgba(22,27,34,0.7);border:1px solid var(--border);border-radius:14px;
+    padding:20px;margin:16px auto;max-width:520px;text-align:left;}
 
-  .toast {
-    position:fixed; bottom:26px; right:26px; background:#161b22; border:1px solid #30363d;
-    border-left:4px solid var(--blue); padding:14px 20px; border-radius:10px; display:none;
-    z-index:3000; color:#fff; box-shadow:0 16px 40px rgba(0,0,0,0.6); font-size:13px;
-  }
-  .toast.show { display:block; animation:slideIn .25s; }
-  .toast.ok { border-left-color:var(--green); }
-  .toast.err { border-left-color:var(--red); }
-  @keyframes slideIn { from{ transform:translateX(100%); opacity:0; } to{ transform:translateX(0); opacity:1; } }
-  .hidden { display:none !important; }
+  .toast{position:fixed;bottom:26px;right:26px;background:#161b22;border:1px solid #30363d;
+    border-left:4px solid var(--blue);padding:14px 20px;border-radius:10px;display:none;z-index:3000;
+    color:#fff;box-shadow:0 16px 40px rgba(0,0,0,0.6);font-size:13px;}
+  .toast.show{display:block;animation:slideIn .25s;}
+  .toast.ok{border-left-color:var(--green);}
+  .toast.err{border-left-color:var(--red);}
+  @keyframes slideIn{from{transform:translateX(100%);opacity:0;}to{transform:translateX(0);opacity:1;}}
+  .hidden{display:none !important;}
 </style>
 </head>
 <body>
 
-<!-- AUTH -->
 <div id="authScreen" class="auth-screen">
   <div class="auth-card">
     <div class="auth-logo">🌌</div>
@@ -774,7 +797,6 @@ const HTML = `<!DOCTYPE html>
   </div>
 </div>
 
-<!-- APP -->
 <div id="app" class="app hidden">
   <aside class="sidebar">
     <div class="brand"><div class="brand-ico">🌌</div><span>Nebula Host</span></div>
@@ -795,7 +817,6 @@ const HTML = `<!DOCTYPE html>
   </main>
 </div>
 
-<!-- MODAL -->
 <div class="modal" id="srvModal">
   <div class="modal-box">
     <div class="modal-header">
@@ -890,13 +911,13 @@ const HTML = `<!DOCTYPE html>
 <script>
 let token = localStorage.getItem('wb_token') || null;
 let authMode = 'login';
-let state = { coins: 0, hostings: [] };
+let state = { coins: 0, hostings: [], coinsToday: 0, lastCoinAt: 0 };
 let currentIdx = -1;
 let selectedLang = 'python';
 let ws = null, uptimeTimer = null, wsReconnectTimer = null, wsPingTimer = null;
 let selFile = null, editingFileName = null;
+let claimTimer = null;
 
-// ================== AUTH (LƯU ĐĂNG NHẬP) ==================
 function toggleAuth() {
   authMode = authMode === 'login' ? 'register' : 'login';
   document.getElementById('authTitle').textContent = authMode === 'login' ? 'Chào mừng trở lại' : 'Tạo tài khoản mới';
@@ -925,32 +946,29 @@ async function doAuth() {
     document.getElementById('avatar').textContent = u[0].toUpperCase();
     showPage('dashboard');
     toast('Xin chào ' + u + ' 👋', 'ok');
-  } catch (e) {
-    toast('Lỗi kết nối server', 'err');
-  }
+  } catch (e) { toast('Lỗi kết nối server', 'err'); }
 }
 
 async function loadMe() {
   const r = await fetch('/api/auth/me', { headers: { 'x-auth-token': token } });
   if (!r.ok) { logout(); return false; }
   const j = await r.json();
-  state.coins = j.coins; state.hostings = j.hostings || [];
+  state.coins = j.coins;
+  state.hostings = j.hostings || [];
+  state.coinsToday = j.coinsToday || 0;
+  state.lastCoinAt = j.lastCoinAt || 0;
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
   document.getElementById('avatar').textContent = j.username[0].toUpperCase();
   return true;
 }
 
 function logout() {
-  if (token) {
-    fetch('/api/auth/logout', { method: 'POST', headers: { 'x-auth-token': token } }).catch(()=>{});
-  }
-  token = null;
-  localStorage.removeItem('wb_token');
+  if (token) fetch('/api/auth/logout', { method: 'POST', headers: { 'x-auth-token': token } }).catch(()=>{});
+  token = null; localStorage.removeItem('wb_token');
   document.getElementById('app').classList.add('hidden');
   document.getElementById('authScreen').classList.remove('hidden');
 }
 
-// ================== PAGES ==================
 function showPage(p) {
   document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(el => {
@@ -961,23 +979,30 @@ function showPage(p) {
 
   if (p === 'dashboard') {
     c.innerHTML = '<div class="grid-2">' +
-      '<div class="card"><h2>💎 Nhận xu miễn phí</h2><p class="muted" style="margin-bottom:14px;">Mỗi ngày nhận 10 xu. Dùng xu để mua server.</p><button id="claimBtn" style="width:100%;padding:13px;" onclick="claim()">Nhận 10 xu hôm nay</button></div>' +
+      '<div class="card"><h2>💎 Nhặt xu</h2><p class="muted" style="margin-bottom:14px;">Mỗi lần bấm được <b>+1 xu</b>, đợi 10 giây mới nhặt tiếp. Tối đa 10 xu/ngày.</p>' +
+      '<button id="claimBtn" style="width:100%;padding:13px;" onclick="claim()">Nhặt 1 xu</button>' +
+      '<p class="muted" style="margin-top:10px;" id="claimInfo"></p></div>' +
       '<div class="card"><h2>🖥️ Server của bạn</h2><div id="srvList"></div></div></div>' +
       '<div style="margin-top:20px;" class="card"><h2>🚀 Tạo server mới</h2>' +
       '<div style="display:flex;gap:10px;margin-bottom:16px;">' +
       '<div class="lang-opt" data-lang="python" onclick="pickLang(\\'python\\')" style="flex:1;padding:12px;border:1px solid #58a6ff;background:rgba(88,166,255,0.12);border-radius:10px;cursor:pointer;text-align:center;color:#58a6ff;font-weight:700;">🐍 Python</div>' +
       '<div class="lang-opt" data-lang="node" onclick="pickLang(\\'node\\')" style="flex:1;padding:12px;border:1px solid rgba(240,246,252,0.1);background:rgba(13,17,23,0.6);border-radius:10px;cursor:pointer;text-align:center;color:#8b949e;font-weight:700;">🟩 Node.js</div></div>' +
       '<div class="grid-2">' +
-      '<div class="plan-box"><h3>Gói Cơ Bản</h3><div class="muted">CPU 30% · RAM 256MB · Disk 1GB</div><div class="price">10 xu</div><button onclick="buy(10)" id="buy10">Mua ngay</button></div>' +
-      '<div class="plan-box"><h3>Gói Nhân Đôi</h3><div class="muted">CPU 60% · RAM 512MB · Disk 2GB</div><div class="price">20 xu</div><button onclick="buy(20)" id="buy20">Mua ngay</button></div>' +
-      '</div></div>';
+      '<div class="plan-box"><h3>Gói Cơ Bản</h3><div class="muted">CPU 30% · RAM 256MB · Disk 1GB · Hạn 7 ngày</div><div class="price">10 xu</div><button onclick="buy(10)" id="buy10">Mua ngay</button></div>' +
+      '<div class="plan-box"><h3>Gói Nhân Đôi</h3><div class="muted">CPU 60% · RAM 512MB · Disk 2GB · Hạn 7 ngày</div><div class="price">20 xu</div><button onclick="buy(20)" id="buy20">Mua ngay</button></div>' +
+      '</div><p class="muted" style="margin-top:14px;">⏳ Sau 7 ngày: nếu tài khoản còn đủ xu, server tự động gia hạn. Nếu không đủ xu, server sẽ tự động bị xóa.</p></div>';
     renderServers();
     refreshBuyButtons();
+    updateClaimUI();
   } else if (p === 'servers') {
     c.innerHTML = '<div id="srvListFull"></div>';
     renderServersFull();
   } else if (p === 'coins') {
-    c.innerHTML = '<div class="card"><h2>Số dư: <span style="color:#fbbf24;">' + state.coins + ' xu</span></h2><p class="muted" style="margin:12px 0;">Nhận 10 xu mỗi ngày.</p><button onclick="claim()" style="padding:12px 24px;">Nhận 10 xu hôm nay</button></div>';
+    c.innerHTML = '<div class="card"><h2>Số dư: <span style="color:#fbbf24;">' + state.coins + ' xu</span></h2>' +
+      '<p class="muted" style="margin:12px 0;">Nhặt +1 xu mỗi 10 giây, tối đa 10 xu/ngày.</p>' +
+      '<button onclick="claim()" id="claimBtn2" style="padding:12px 24px;">Nhặt 1 xu</button>' +
+      '<p class="muted" style="margin-top:10px;" id="claimInfo2"></p></div>';
+    updateClaimUI();
   }
 }
 
@@ -997,14 +1022,59 @@ function refreshBuyButtons() {
   if (b20) b20.disabled = state.coins < 20;
 }
 
+// ===== UI NÚT NHẶT XU =====
+function updateClaimUI() {
+  const now = Date.now();
+  const remaining = Math.max(0, 10 * 1000 - (now - state.lastCoinAt));
+  const today = new Date().toISOString().slice(0,10);
+  const maxed = (state.coinsToday || 0) >= 10;
+
+  const btn = document.getElementById('claimBtn') || document.getElementById('claimBtn2');
+  const info = document.getElementById('claimInfo') || document.getElementById('claimInfo2');
+
+  if (btn) {
+    if (maxed) {
+      btn.disabled = true;
+      btn.textContent = '✅ Đã đủ 10 xu hôm nay';
+    } else if (remaining > 0) {
+      btn.disabled = true;
+      btn.textContent = '⏳ ' + Math.ceil(remaining / 1000) + 's...';
+    } else {
+      btn.disabled = false;
+      btn.textContent = 'Nhặt 1 xu';
+    }
+  }
+  if (info) {
+    info.textContent = 'Hôm nay: ' + (state.coinsToday || 0) + '/10 xu';
+  }
+
+  if (claimTimer) clearInterval(claimTimer);
+  if (!maxed && remaining > 0) {
+    claimTimer = setInterval(() => {
+      updateClaimUI();
+    }, 250);
+  }
+}
+
 async function claim() {
   const r = await fetch('/api/auth/claim', { method: 'POST', headers: { 'x-auth-token': token } });
   const j = await r.json();
-  if (!r.ok) return toast(j.error === 'already' ? 'Đã nhận hôm nay' : 'Lỗi', 'err');
+  if (!r.ok) {
+    if (j.error === 'cooldown') {
+      state.lastCoinAt = Date.now() - (10000 - j.waitMs);
+      updateClaimUI();
+      return toast(j.message, 'err');
+    }
+    if (j.error === 'max_today') return toast(j.message || 'Hết xu hôm nay', 'err');
+    return toast(j.error || 'Lỗi', 'err');
+  }
   state.coins = j.coins;
+  state.coinsToday = j.coinsToday;
+  state.lastCoinAt = j.lastCoinAt;
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
   refreshBuyButtons();
-  toast('+10 xu! 💎', 'ok');
+  updateClaimUI();
+  toast('+1 xu! 💎', 'ok');
 }
 
 async function buy(price) {
@@ -1023,9 +1093,12 @@ async function buy(price) {
   });
   if (!r.ok) return toast('Tạo server fail', 'err');
   state.coins -= price;
+  const now = Date.now();
   state.hostings.unshift({
     id, language: selectedLang, plan: price, cpu: specs.cpu, memory: specs.memory, storage: specs.storage,
-    memoryMB: specs.memoryMB, entry, isRunning: false, name: (selectedLang === 'python' ? 'Python' : 'Node') + ' Server #' + (state.hostings.length + 1),
+    memoryMB: specs.memoryMB, entry, isRunning: false,
+    createdAt: now, expiresAt: now + 7*24*60*60*1000,
+    name: (selectedLang === 'python' ? 'Python' : 'Node') + ' Server #' + (state.hostings.length + 1),
   });
   await fetch('/api/auth/save', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
@@ -1034,7 +1107,26 @@ async function buy(price) {
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
   renderServers();
   refreshBuyButtons();
-  toast('Mua server thành công! 🚀', 'ok');
+  toast('Mua server thành công! Hạn 7 ngày 🚀', 'ok');
+}
+
+function timeLeftText(expiresAt) {
+  if (!expiresAt) return 'Chưa rõ hạn';
+  const ms = expiresAt - Date.now();
+  if (ms <= 0) return 'Đã hết hạn';
+  const d = Math.floor(ms / (24*3600*1000));
+  const h = Math.floor((ms % (24*3600*1000)) / (3600*1000));
+  const m = Math.floor((ms % (3600*1000)) / (60*1000));
+  if (d > 0) return 'Còn ' + d + ' ngày ' + h + ' giờ';
+  if (h > 0) return 'Còn ' + h + ' giờ ' + m + ' phút';
+  return 'Còn ' + m + ' phút';
+}
+function expiryClass(expiresAt) {
+  if (!expiresAt) return '';
+  const ms = expiresAt - Date.now();
+  if (ms <= 24*3600*1000) return 'danger';
+  if (ms <= 2*24*3600*1000) return 'warn';
+  return '';
 }
 
 function renderServers() {
@@ -1052,16 +1144,18 @@ function renderServersFull() {
 }
 function srvCardHTML(h, i) {
   const on = h.isRunning;
+  const exp = timeLeftText(h.expiresAt);
+  const eCls = expiryClass(h.expiresAt);
   return '<div class="srv-card">' +
     '<div class="srv-top">' +
       '<div class="srv-name"><span class="dot ' + (on?'on':'off') + '"></span>' + (h.name || 'Server') + ' <span class="muted" style="font-weight:400;">(' + h.language + ')</span></div>' +
       '<div class="badge ' + (on?'on':'off') + '">' + (on?'ONLINE':'OFFLINE') + '</div>' +
     '</div>' +
     '<div class="srv-meta">ID: ' + h.id + ' · RAM ' + h.memory + ' · Disk ' + h.storage + ' · Gói ' + h.plan + ' xu</div>' +
+    '<div class="srv-expiry ' + eCls + '">⏳ ' + exp + ' · tự gia hạn -' + h.plan + ' xu nếu đủ</div>' +
   '</div>';
 }
 
-// ================== MODAL ==================
 function openModal(i) {
   currentIdx = i;
   const h = state.hostings[i];
@@ -1105,16 +1199,13 @@ function connectWS(id) {
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
   if (wsPingTimer) clearInterval(wsPingTimer);
   if (ws) { ws.onclose = null; ws.close(); }
-
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(proto + '://' + location.host + '/ws?server=' + id);
-
   ws.onopen = () => {
     wsPingTimer = setInterval(() => {
       if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' }));
     }, 20000);
   };
-
   ws.onmessage = ev => {
     try {
       const m = JSON.parse(ev.data);
@@ -1123,7 +1214,6 @@ function connectWS(id) {
       else if (m.type === 'exit') { setRunUI(false); addLog('sys', 'Server stopped (code=' + m.code + ')'); }
     } catch {}
   };
-
   ws.onclose = () => {
     if (wsPingTimer) clearInterval(wsPingTimer);
     if (currentIdx !== -1) wsReconnectTimer = setTimeout(() => connectWS(id), 2000);
@@ -1196,7 +1286,6 @@ async function loadNetwork() {
   document.getElementById('netProto').textContent = j.protocol;
 }
 
-// ================== FILES ==================
 async function refreshFiles() {
   const h = state.hostings[currentIdx];
   const r = await fetch('/api/servers/' + h.id + '/files', { headers: { 'x-auth-token': token } });
@@ -1317,7 +1406,6 @@ async function saveFile() {
   toast('Đã lưu file', 'ok');
 }
 
-// ================== BACKUPS ==================
 async function loadBackups() {
   const h = state.hostings[currentIdx]; if (!h) return;
   const r = await fetch('/api/servers/' + h.id + '/backups', { headers: { 'x-auth-token': token } });
@@ -1367,7 +1455,6 @@ function toast(msg, type) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
 }
 
-// ================== BOOT (TỰ ĐỘNG ĐĂNG NHẬP LẠI) ==================
 (async function boot() {
   if (token) {
     try {
