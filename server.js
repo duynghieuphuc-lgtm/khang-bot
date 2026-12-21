@@ -26,6 +26,14 @@ const COIN_COOLDOWN_MS = 10 * 1000;
 const COIN_PER_CLAIM = 1;
 const COIN_MAX_PER_DAY = 10;
 
+// Danh sách admin cố định (có thể thêm qua biến môi trường ADMIN_USERS)
+const ADMIN_USERS = new Set(
+  (process.env.ADMIN_USERS || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+
 const PLANS = {
   10:  { name: 'Starter',   cpu: 30,  memory: '256 MiB', storage: '1 GiB',  memoryMB: 256,  storageMB: 1024, color: '#58a6ff' },
   20:  { name: 'Double',    cpu: 60,  memory: '512 MiB', storage: '2 GiB',  memoryMB: 512,  storageMB: 2048, color: '#bc8cff' },
@@ -107,11 +115,27 @@ function todayStr() {
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 
+function isAdminUser(username) {
+  if (!username) return false;
+  if (ADMIN_USERS.has(username.toLowerCase())) return true;
+  const users = loadUsers();
+  const list = Object.keys(users);
+  // Tài khoản đầu tiên được tạo trên hệ thống sẽ tự thành admin
+  if (list.length > 0 && list[0].toLowerCase() === username.toLowerCase()) return true;
+  return false;
+}
+
 function authReq(req, res, next) {
   const t = req.headers['x-auth-token'] || req.query.token;
   if (!t || !TOKENS.has(t)) return res.status(401).json({ error: 'unauthorized' });
   req.user = TOKENS.get(t);
   req.token = t;
+  req.isAdmin = isAdminUser(req.user);
+  next();
+}
+
+function adminReq(req, res, next) {
+  if (!req.isAdmin) return res.status(403).json({ error: 'Chỉ Admin mới có quyền truy cập' });
   next();
 }
 
@@ -124,13 +148,14 @@ app.post('/api/auth/register', (req, res) => {
   const salt = crypto.randomBytes(8).toString('hex');
   users[username] = {
     salt, pw: hashPw(password, salt),
-    coins: 0, coinsToday: 0, lastCoinAt: 0, lastClaim: null, hostings: []
+    coins: 0, coinsToday: 0, lastCoinAt: 0, lastClaim: null, hostings: [],
+    createdAt: Date.now()
   };
   saveUsers(users);
   const token = makeToken();
   TOKENS.set(token, username);
   saveSessions(Object.fromEntries(TOKENS));
-  res.json({ token, username });
+  res.json({ token, username, isAdmin: isAdminUser(username) });
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -141,7 +166,7 @@ app.post('/api/auth/login', (req, res) => {
   const token = makeToken();
   TOKENS.set(token, username);
   saveSessions(Object.fromEntries(TOKENS));
-  res.json({ token, username });
+  res.json({ token, username, isAdmin: isAdminUser(username) });
 });
 
 app.get('/api/auth/me', authReq, (req, res) => {
@@ -150,6 +175,7 @@ app.get('/api/auth/me', authReq, (req, res) => {
   if (!u) return res.status(401).json({ error: 'no user' });
   res.json({
     username: req.user,
+    isAdmin: req.isAdmin,
     coins: u.coins,
     coinsToday: u.coinsToday || 0,
     lastCoinAt: u.lastCoinAt || 0,
@@ -189,6 +215,101 @@ app.post('/api/auth/save', authReq, (req, res) => {
   const u = users[req.user];
   if (typeof req.body.coins === 'number') u.coins = req.body.coins;
   if (Array.isArray(req.body.hostings)) u.hostings = req.body.hostings;
+  saveUsers(users);
+  res.json({ ok: true });
+});
+
+// ============================================================
+//  ADMIN API — ĐIỀU KHIỂN TẤT CẢ SERVER & USER
+// ============================================================
+app.get('/api/admin/overview', authReq, adminReq, (req, res) => {
+  const users = loadUsers();
+  const list = [];
+  let totalServers = 0, totalRunning = 0, totalCoins = 0;
+  for (const uname of Object.keys(users)) {
+    const u = users[uname];
+    const hs = Array.isArray(u.hostings) ? u.hostings : [];
+    totalServers += hs.length;
+    totalCoins += (u.coins || 0);
+    for (const h of hs) {
+      const isRun = running.has(h.id);
+      if (isRun) totalRunning++;
+      list.push({
+        owner: uname,
+        isAdmin: isAdminUser(uname),
+        id: h.id,
+        name: h.name || 'Server',
+        language: h.language,
+        plan: h.plan,
+        cpu: h.cpu,
+        memory: h.memory,
+        storage: h.storage,
+        entry: h.entry,
+        isRunning: isRun,
+        createdAt: h.createdAt || 0,
+        expiresAt: h.expiresAt || 0
+      });
+    }
+  }
+  res.json({
+    totalUsers: Object.keys(users).length,
+    totalServers,
+    totalRunning,
+    totalCoins,
+    users: Object.keys(users).map(uname => ({
+      username: uname,
+      coins: users[uname].coins || 0,
+      servers: (users[uname].hostings || []).length,
+      isAdmin: isAdminUser(uname),
+      createdAt: users[uname].createdAt || 0
+    })),
+    servers: list
+  });
+});
+
+app.post('/api/admin/users/:username/coins', authReq, adminReq, (req, res) => {
+  const users = loadUsers();
+  const u = users[req.params.username];
+  if (!u) return res.status(404).json({ error: 'User không tồn tại' });
+  const amount = Number(req.body.amount || 0);
+  if (!Number.isFinite(amount)) return res.status(400).json({ error: 'amount không hợp lệ' });
+  u.coins = Math.max(0, (u.coins || 0) + amount);
+  saveUsers(users);
+  res.json({ ok: true, coins: u.coins });
+});
+
+app.delete('/api/admin/users/:username', authReq, adminReq, (req, res) => {
+  const uname = req.params.username;
+  if (uname.toLowerCase() === req.user.toLowerCase())
+    return res.status(400).json({ error: 'Không thể tự xóa chính mình' });
+  const users = loadUsers();
+  const u = users[uname];
+  if (!u) return res.status(404).json({ error: 'User không tồn tại' });
+  for (const h of (u.hostings || [])) {
+    killServerProcess(h.id);
+    try { fs.rmSync(path.join(SERVERS_DIR, h.id), { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(path.join(BACKUPS_DIR, h.id), { recursive: true, force: true }); } catch {}
+  }
+  delete users[uname];
+  saveUsers(users);
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/servers/:id', authReq, adminReq, (req, res) => {
+  const id = req.params.id;
+  const users = loadUsers();
+  let found = false;
+  for (const uname of Object.keys(users)) {
+    const u = users[uname];
+    if (!Array.isArray(u.hostings)) continue;
+    const before = u.hostings.length;
+    u.hostings = u.hostings.filter(h => h.id !== id);
+    if (u.hostings.length !== before) found = true;
+  }
+  if (!found) return res.status(404).json({ error: 'Không tìm thấy server' });
+  killServerProcess(id);
+  try { fs.rmSync(path.join(SERVERS_DIR, id), { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(path.join(BACKUPS_DIR, id), { recursive: true, force: true }); } catch {}
   saveUsers(users);
   res.json({ ok: true });
 });
@@ -252,8 +373,27 @@ function broadcast(id, msg) {
   for (const ws of r.wsClients) if (ws.readyState === 1) ws.send(data);
 }
 
+// Admin có thể start/stop server của bất kỳ user nào
+function findServerOwner(id) {
+  const users = loadUsers();
+  for (const uname of Object.keys(users)) {
+    const u = users[uname];
+    if (Array.isArray(u.hostings) && u.hostings.some(h => h.id === id)) return uname;
+  }
+  return null;
+}
+
+function canControlServer(req, id) {
+  const owner = findServerOwner(id);
+  if (!owner) return false;
+  return req.isAdmin || owner.toLowerCase() === req.user.toLowerCase();
+}
+
 app.post('/api/servers/:id/start', authReq, (req, res) => {
   const id = req.params.id;
+  if (!canControlServer(req, id))
+    return res.status(403).json({ error: 'Bạn không có quyền điều khiển server này' });
+
   if (running.has(id)) {
     try {
       const old = running.get(id);
@@ -325,6 +465,8 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
 
 app.post('/api/servers/:id/stop', authReq, (req, res) => {
   const id = req.params.id;
+  if (!canControlServer(req, id))
+    return res.status(403).json({ error: 'Bạn không có quyền điều khiển server này' });
   const r = running.get(id);
   if (!r) return res.json({ ok: true, note: 'already stopped' });
   try {
@@ -338,15 +480,21 @@ app.post('/api/servers/:id/stop', authReq, (req, res) => {
 });
 
 app.post('/api/servers/:id/stdin', authReq, (req, res) => {
-  const r = running.get(req.params.id);
+  const id = req.params.id;
+  if (!canControlServer(req, id))
+    return res.status(403).json({ error: 'Bạn không có quyền điều khiển server này' });
+  const r = running.get(id);
   if (!r) return res.status(400).json({ error: 'not running' });
   r.proc.stdin.write(req.body.line + '\n');
   res.json({ ok: true });
 });
 
 app.get('/api/servers/:id/status', authReq, (req, res) => {
-  const r = running.get(req.params.id);
-  if (!r) return res.json({ running: false, uptime: 0, pid: null, memoryMB: 0, diskMB: dirSizeMB(srvDir(req.params.id)) });
+  const id = req.params.id;
+  if (!canControlServer(req, id))
+    return res.status(403).json({ error: 'Bạn không có quyền xem server này' });
+  const r = running.get(id);
+  if (!r) return res.json({ running: false, uptime: 0, pid: null, memoryMB: 0, diskMB: dirSizeMB(srvDir(id)) });
   const mem = r.docker ? 0 : readMemoryMB(r.proc.pid);
   res.json({
     running: true,
@@ -356,19 +504,22 @@ app.get('/api/servers/:id/status', authReq, (req, res) => {
 });
 
 // ============================================================
-//  FILES / BACKUPS / NETWORK
+//  FILES / BACKUPS / NETWORK (cho phép admin xem tất cả)
 // ============================================================
 app.get('/api/servers/:id/files', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try { res.json(listFiles(req.params.id, req.query.path || '')); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.get('/api/servers/:id/files/*splat', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const p = safeJoin(srvDir(req.params.id), wildcardPath(req));
     res.type('text/plain').send(fs.readFileSync(p, 'utf8'));
   } catch (e) { res.status(404).json({ error: e.message }); }
 });
 app.post('/api/servers/:id/files/*splat', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const p = safeJoin(srvDir(req.params.id), wildcardPath(req));
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -377,16 +528,19 @@ app.post('/api/servers/:id/files/*splat', authReq, (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.delete('/api/servers/:id/files/*splat', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     fs.rmSync(safeJoin(srvDir(req.params.id), wildcardPath(req)), { recursive: true, force: true });
     res.json({ ok: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.post('/api/servers/:id/mkdir', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try { fs.mkdirSync(safeJoin(srvDir(req.params.id), req.body.name), { recursive: true }); res.json({ ok: true }); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.post('/api/servers/:id/rename', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const base = srvDir(req.params.id);
     fs.renameSync(safeJoin(base, req.body.from), safeJoin(base, req.body.to));
@@ -396,6 +550,7 @@ app.post('/api/servers/:id/rename', authReq, (req, res) => {
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 app.post('/api/servers/:id/upload', authReq, upload.single('file'), (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const p = safeJoin(srvDir(req.params.id), req.file.originalname);
     fs.writeFileSync(p, req.file.buffer);
@@ -403,6 +558,7 @@ app.post('/api/servers/:id/upload', authReq, upload.single('file'), (req, res) =
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.post('/api/servers/:id/unzip/*splat', authReq, async (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const dir = srvDir(req.params.id);
     const zipPath = safeJoin(dir, wildcardPath(req));
@@ -420,6 +576,7 @@ app.post('/api/servers/:id/unzip/*splat', authReq, async (req, res) => {
 });
 
 app.get('/api/servers/:id/backups', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   const dir = path.join(BACKUPS_DIR, req.params.id);
   fs.mkdirSync(dir, { recursive: true });
   const list = fs.readdirSync(dir).map(f => {
@@ -429,6 +586,7 @@ app.get('/api/servers/:id/backups', authReq, (req, res) => {
   res.json(list);
 });
 app.post('/api/servers/:id/backups', authReq, async (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const id = req.params.id;
     const dir = path.join(BACKUPS_DIR, id);
@@ -449,6 +607,7 @@ app.post('/api/servers/:id/backups', authReq, async (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.post('/api/servers/:id/backups/:name/restore', authReq, async (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try {
     const id = req.params.id;
     const zip = await JSZip.loadAsync(fs.readFileSync(path.join(BACKUPS_DIR, id, req.params.name)));
@@ -465,6 +624,7 @@ app.post('/api/servers/:id/backups/:name/restore', authReq, async (req, res) => 
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 app.delete('/api/servers/:id/backups/:name', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   try { fs.rmSync(path.join(BACKUPS_DIR, req.params.id, req.params.name), { force: true }); res.json({ ok: true }); }
   catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -473,6 +633,7 @@ const NETWORK_FILE = path.join(DATA_DIR, 'network.json');
 function loadNet() { try { return JSON.parse(fs.readFileSync(NETWORK_FILE, 'utf8')); } catch { return {}; } }
 function saveNet(n) { fs.writeFileSync(NETWORK_FILE, JSON.stringify(n, null, 2)); }
 app.get('/api/servers/:id/network', authReq, (req, res) => {
+  if (!canControlServer(req, req.params.id)) return res.status(403).json({ error: 'forbidden' });
   const n = loadNet();
   const id = req.params.id;
   if (!n[id]) {
@@ -539,7 +700,7 @@ processExpirations();
 setInterval(processExpirations, 30 * 60 * 1000);
 
 // ============================================================
-//  WEBSOCKET
+//  WEBSOCKET (admin cũng xem được console mọi server)
 // ============================================================
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url, 'http://x');
@@ -650,6 +811,11 @@ const HTML = `<!DOCTYPE html>
   .nav-item:hover{background:rgba(255,255,255,0.05);color:var(--text);}
   .nav-item.active{background:linear-gradient(90deg,rgba(79,140,255,0.22),rgba(188,140,255,0.08));
     color:#fff;border-left:3px solid var(--blue);}
+  .nav-admin{padding:11px 14px;border-radius:10px;cursor:pointer;color:#fbbf24;margin-bottom:4px;
+    display:flex;align-items:center;gap:12px;font-size:14px;font-weight:600;transition:.18s;
+    background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.25);}
+  .nav-admin:hover{background:rgba(251,191,36,0.16);}
+  .nav-admin.active{background:rgba(251,191,36,0.2);border-color:rgba(251,191,36,0.5);color:#fff;}
   .main{flex:1;padding:30px 38px;overflow-y:auto;max-width:1400px;margin:0 auto;width:100%;}
   .topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:30px;flex-wrap:wrap;gap:12px;}
   .topbar h1{font-size:26px;font-weight:800;letter-spacing:-0.6px;
@@ -662,7 +828,7 @@ const HTML = `<!DOCTYPE html>
 
   .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:20px;}
   @media (max-width:960px){.grid-2{grid-template-columns:1fr;}.sidebar{width:78px;padding:16px 8px;}
-    .brand span,.nav-item span.label{display:none;}.main{padding:20px;}}
+    .brand span,.nav-item span.label,.nav-admin span.label{display:none;}.main{padding:20px;}}
   .card{background:var(--card);backdrop-filter:blur(16px);border:1px solid var(--border);
     border-radius:18px;padding:24px;box-shadow:0 12px 36px rgba(0,0,0,0.4),inset 0 1px 0 rgba(255,255,255,0.04);}
   .card h2{font-size:16px;font-weight:700;margin-bottom:16px;display:flex;align-items:center;gap:8px;}
@@ -797,6 +963,7 @@ const HTML = `<!DOCTYPE html>
     <div class="nav-item active" onclick="showPage('dashboard')">📊 <span class="label">Dashboard</span></div>
     <div class="nav-item" onclick="showPage('servers')">🖥️ <span class="label">Servers</span></div>
     <div class="nav-item" onclick="showPage('coins')">💎 <span class="label">Coins</span></div>
+    <div id="adminNav" class="nav-admin hidden" onclick="showPage('admin')">🛡️ <span class="label">Admin Panel</span></div>
     <div class="nav-item" onclick="logout()">🚪 <span class="label">Đăng xuất</span></div>
   </aside>
   <main class="main">
@@ -905,8 +1072,9 @@ const HTML = `<!DOCTYPE html>
 <script>
 let token = localStorage.getItem('wb_token') || null;
 let authMode = 'login';
-let state = { coins: 0, hostings: [], coinsToday: 0, lastCoinAt: 0, plans: {} };
+let state = { coins: 0, hostings: [], coinsToday: 0, lastCoinAt: 0, plans: {}, isAdmin: false, username: '' };
 let currentIdx = -1;
+let currentServerId = null;
 let selectedLang = 'python';
 let ws = null, uptimeTimer = null, wsReconnectTimer = null, wsPingTimer = null;
 let selFile = null, editingFileName = null;
@@ -947,6 +1115,8 @@ async function loadMe() {
   const r = await fetch('/api/auth/me', { headers: { 'x-auth-token': token } });
   if (!r.ok) { logout(); return false; }
   const j = await r.json();
+  state.username = j.username;
+  state.isAdmin = !!j.isAdmin;
   state.coins = j.coins;
   state.hostings = j.hostings || [];
   state.coinsToday = j.coinsToday || 0;
@@ -954,6 +1124,7 @@ async function loadMe() {
   state.plans = j.plans || {};
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
   document.getElementById('avatar').textContent = j.username[0].toUpperCase();
+  document.getElementById('adminNav').classList.toggle('hidden', !state.isAdmin);
   return true;
 }
 
@@ -976,11 +1147,16 @@ function planCardsHTML() {
 }
 
 function showPage(p) {
-  document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
-  document.querySelectorAll('.nav-item').forEach(el => {
-    if (el.textContent.toLowerCase().includes(p === 'coins' ? 'coin' : p)) el.classList.add('active');
+  if (p === 'admin' && !state.isAdmin) return;
+  document.querySelectorAll('.nav-item, .nav-admin').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.nav-item, .nav-admin').forEach(el => {
+    if (p === 'admin' && el.id === 'adminNav') el.classList.add('active');
+    else if (p !== 'admin' && el.textContent.toLowerCase().includes(p === 'coins' ? 'coin' : p)) el.classList.add('active');
   });
-  document.getElementById('pageTitle').textContent = p === 'dashboard' ? 'Dashboard' : p === 'servers' ? 'Servers' : 'Coins';
+  document.getElementById('pageTitle').textContent =
+    p === 'dashboard' ? 'Dashboard' :
+    p === 'servers' ? 'Servers' :
+    p === 'coins' ? 'Coins' : '🛡️ Admin Panel';
   const c = document.getElementById('pageContent');
 
   if (p === 'dashboard') {
@@ -1007,7 +1183,118 @@ function showPage(p) {
       '<button onclick="claim()" id="claimBtn2" style="padding:12px 24px;">Nhặt 1 xu</button>' +
       '<p class="muted" style="margin-top:10px;" id="claimInfo2"></p></div>';
     updateClaimUI();
+  } else if (p === 'admin') {
+    loadAdminPanel(c);
   }
+}
+
+async function loadAdminPanel(c) {
+  c.innerHTML = '<p class="muted">Đang tải dữ liệu admin...</p>';
+  try {
+    const r = await fetch('/api/admin/overview', { headers: { 'x-auth-token': token } });
+    if (!r.ok) { c.innerHTML = '<p class="muted">Không có quyền hoặc lỗi tải dữ liệu.</p>'; return; }
+    const j = await r.json();
+    let html = '<div class="grid-2" style="margin-bottom:20px;">' +
+      '<div class="card"><h2>👥 Tổng quan hệ thống</h2>' +
+      '<div class="stats" style="grid-template-columns:repeat(2,1fr);">' +
+      '<div class="stat"><div class="lbl">Users</div><div class="val">' + j.totalUsers + '</div></div>' +
+      '<div class="stat"><div class="lbl">Tổng server</div><div class="val">' + j.totalServers + '</div></div>' +
+      '<div class="stat"><div class="lbl">Đang chạy</div><div class="val" style="color:#3fb950;">' + j.totalRunning + '</div></div>' +
+      '<div class="stat"><div class="lbl">Tổng xu</div><div class="val" style="color:#fbbf24;">' + j.totalCoins + '</div></div>' +
+      '</div></div>' +
+      '<div class="card"><h2>👤 Danh sách User</h2>' +
+      (j.users.length ? j.users.map(u =>
+        '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid #2a3441;border-radius:10px;margin-bottom:8px;">' +
+          '<div><strong>' + u.username + '</strong> ' + (u.isAdmin ? '<span class="badge on">ADMIN</span>' : '') +
+          ' <span class="muted">· ' + u.coins + ' xu · ' + u.servers + ' server</span></div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button class="gray" onclick="adminAddCoins(\\'' + u.username + '\\', 10)">+10xu</button>' +
+            '<button class="gray" onclick="adminAddCoins(\\'' + u.username + '\\', 50)">+50xu</button>' +
+            '<button class="red" onclick="adminDeleteUser(\\'' + u.username + '\\')">Xóa</button>' +
+          '</div>' +
+        '</div>'
+      ).join('') : '<p class="muted">Chưa có user.</p>') +
+      '</div></div>' +
+      '<div class="card"><h2>🖥️ Tất cả Server (' + j.servers.length + ')</h2>' +
+      (j.servers.length ? j.servers.map(s =>
+        '<div class="srv-card" onclick="adminOpenServer(\\'' + s.id + '\\')" style="--srv-color:#fbbf24;">' +
+          '<div class="srv-top">' +
+            '<div class="srv-name"><span class="dot ' + (s.isRunning?'on':'off') + '"></span>' + s.name + ' <span class="muted" style="font-weight:400;">(' + s.language + ')</span></div>' +
+            '<div class="badge ' + (s.isRunning?'on':'off') + '">' + (s.isRunning?'ONLINE':'OFFLINE') + '</div>' +
+          '</div>' +
+          '<div class="srv-meta">Chủ: <b>' + s.owner + '</b> · ID: ' + s.id + ' · CPU ' + s.cpu + '% · RAM ' + s.memory + ' · Disk ' + s.storage + ' · Gói ' + s.plan + ' xu</div>' +
+          '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">' +
+            '<button class="blue" onclick="event.stopPropagation();adminControl(\\'' + s.id + '\\', \\'start\\')">▶ Start</button>' +
+            '<button class="red" onclick="event.stopPropagation();adminControl(\\'' + s.id + '\\', \\'stop\\')">⏹ Stop</button>' +
+            '<button class="gray" onclick="event.stopPropagation();adminDeleteServer(\\'' + s.id + '\\')">🗑 Xóa server</button>' +
+          '</div>' +
+        '</div>'
+      ).join('') : '<p class="muted">Chưa có server nào.</p>') +
+      '</div>';
+    c.innerHTML = html;
+  } catch (e) {
+    c.innerHTML = '<p class="muted">Lỗi tải admin panel.</p>';
+  }
+}
+
+async function adminAddCoins(uname, amount) {
+  const r = await fetch('/api/admin/users/' + encodeURIComponent(uname) + '/coins', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
+    body: JSON.stringify({ amount })
+  });
+  const j = await r.json();
+  if (!r.ok) return toast(j.error || 'Lỗi', 'err');
+  toast('Đã cộng ' + amount + ' xu cho ' + uname + ' (tổng: ' + j.coins + ')', 'ok');
+  showPage('admin');
+}
+
+async function adminDeleteUser(uname) {
+  if (!confirm('Xóa toàn bộ user ' + uname + ' và tất cả server của họ?')) return;
+  const r = await fetch('/api/admin/users/' + encodeURIComponent(uname), {
+    method: 'DELETE', headers: { 'x-auth-token': token }
+  });
+  const j = await r.json();
+  if (!r.ok) return toast(j.error || 'Lỗi', 'err');
+  toast('Đã xóa user ' + uname, 'ok');
+  showPage('admin');
+}
+
+async function adminDeleteServer(id) {
+  if (!confirm('Xóa server ' + id + ' (của bất kỳ user nào)?')) return;
+  const r = await fetch('/api/admin/servers/' + id, {
+    method: 'DELETE', headers: { 'x-auth-token': token }
+  });
+  const j = await r.json();
+  if (!r.ok) return toast(j.error || 'Lỗi', 'err');
+  toast('Đã xóa server ' + id, 'ok');
+  showPage('admin');
+}
+
+async function adminControl(id, action) {
+  const r = await fetch('/api/servers/' + id + '/' + action, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
+    body: JSON.stringify({ language: 'python', memoryMB: 256, cpu: 30 })
+  });
+  const j = await r.json();
+  if (!r.ok) return toast(j.error || 'Lỗi', 'err');
+  toast('Đã ' + action + ' server ' + id, 'ok');
+  showPage('admin');
+}
+
+function adminOpenServer(id) {
+  currentIdx = -1;
+  currentServerId = id;
+  document.getElementById('mTitle').textContent = 'Admin: ' + id;
+  document.getElementById('mSub').textContent = 'Điều khiển với quyền Admin';
+  document.getElementById('stAddr').textContent = location.host + '/' + id;
+  document.getElementById('srvModal').classList.add('show');
+  switchTab('console');
+  document.getElementById('term').innerHTML = '';
+  connectWS(id);
+  refreshFiles(id);
+  pollStatus(id);
+  loadNetwork(id);
+  setRunUI(false);
 }
 
 function pickLang(lang) {
@@ -1146,6 +1433,7 @@ function srvCardHTML(h, i) {
 function openModal(i) {
   currentIdx = i;
   const h = state.hostings[i];
+  currentServerId = h.id;
   document.getElementById('mTitle').textContent = (h.name || 'Server');
   document.getElementById('mSub').textContent = 'ID: ' + h.id + ' · ' + h.language;
   document.getElementById('stAddr').textContent = location.host + '/' + h.id;
@@ -1155,9 +1443,9 @@ function openModal(i) {
   switchTab('console');
   document.getElementById('term').innerHTML = '';
   connectWS(h.id);
-  refreshFiles();
-  pollStatus();
-  loadNetwork();
+  refreshFiles(h.id);
+  pollStatus(h.id);
+  loadNetwork(h.id);
   setRunUI(h.isRunning);
 }
 
@@ -1168,6 +1456,7 @@ function closeModal() {
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   if (uptimeTimer) { clearInterval(uptimeTimer); uptimeTimer = null; }
   currentIdx = -1;
+  currentServerId = null;
 }
 
 function switchTab(t) {
@@ -1179,7 +1468,7 @@ function switchTab(t) {
   else if (t === 'files') { el.style.display = 'flex'; closeEditor(); }
   else el.style.display = 'block';
   if (t === 'backups') loadBackups();
-  if (t === 'network') loadNetwork();
+  if (t === 'network') loadNetwork(currentServerId);
 }
 
 function connectWS(id) {
@@ -1203,7 +1492,7 @@ function connectWS(id) {
   };
   ws.onclose = () => {
     if (wsPingTimer) clearInterval(wsPingTimer);
-    if (currentIdx !== -1) wsReconnectTimer = setTimeout(() => connectWS(id), 2000);
+    if (currentServerId) wsReconnectTimer = setTimeout(() => connectWS(currentServerId), 2000);
   };
 }
 
@@ -1222,16 +1511,25 @@ function setRunUI(on) {
   document.getElementById('btnStart').disabled = on;
   document.getElementById('btnStop').disabled = !on;
   document.getElementById('cmdInput').disabled = !on;
-  const h = state.hostings[currentIdx];
-  if (h) { h.isRunning = on; renderServers(); renderServersFull(); fetch('/api/auth/save', { method:'POST', headers:{'Content-Type':'application/json','x-auth-token':token}, body: JSON.stringify({hostings: state.hostings}) }); }
+  const h = currentIdx >= 0 ? state.hostings[currentIdx] : null;
+  if (h) {
+    h.isRunning = on;
+    renderServers(); renderServersFull();
+    fetch('/api/auth/save', { method:'POST', headers:{'Content-Type':'application/json','x-auth-token':token}, body: JSON.stringify({hostings: state.hostings}) });
+  }
   if (!on) { if (uptimeTimer) clearInterval(uptimeTimer); document.getElementById('stUptime').textContent = '0h 0m 0s'; document.getElementById('stMem').textContent = '0 MiB'; }
 }
 
 async function startServer() {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/start', {
+  const id = currentServerId;
+  if (!id) return;
+  const h = currentIdx >= 0 ? state.hostings[currentIdx] : null;
+  const body = h
+    ? { language: h.language, memoryMB: h.memoryMB, cpu: h.cpu }
+    : { language: 'python', memoryMB: 256, cpu: 30 };
+  const r = await fetch('/api/servers/' + id + '/start', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ language: h.language, memoryMB: h.memoryMB, cpu: h.cpu }),
+    body: JSON.stringify(body),
   });
   const j = await r.json();
   if (!r.ok) return toast(j.error || 'Start failed', 'err');
@@ -1240,22 +1538,22 @@ async function startServer() {
 }
 
 async function stopServer() {
-  const h = state.hostings[currentIdx];
-  if (!h) return;
+  const id = currentServerId;
+  if (!id) return;
   try {
-    const r = await fetch('/api/servers/' + h.id + '/stop', { method: 'POST', headers: { 'x-auth-token': token } });
+    const r = await fetch('/api/servers/' + id + '/stop', { method: 'POST', headers: { 'x-auth-token': token } });
     if (!r.ok) { const j = await r.json().catch(()=>({})); toast(j.error || 'Không dừng được', 'err'); }
   } catch {}
   setRunUI(false);
   addLog('sys', 'Đã gửi lệnh Stop');
 }
 
-function pollStatus() {
+function pollStatus(idArg) {
   if (uptimeTimer) clearInterval(uptimeTimer);
   uptimeTimer = setInterval(async () => {
-    if (currentIdx === -1) return;
-    const h = state.hostings[currentIdx];
-    const r = await fetch('/api/servers/' + h.id + '/status', { headers: { 'x-auth-token': token } });
+    const id = idArg || currentServerId;
+    if (!id) return;
+    const r = await fetch('/api/servers/' + id + '/status', { headers: { 'x-auth-token': token } });
     const j = await r.json();
     const hrs = Math.floor(j.uptime / 3600), mins = Math.floor((j.uptime % 3600) / 60), secs = j.uptime % 60;
     document.getElementById('stUptime').textContent = hrs + 'h ' + mins + 'm ' + secs + 's';
@@ -1264,18 +1562,18 @@ function pollStatus() {
   }, 1000);
 }
 
-async function loadNetwork() {
-  const h = state.hostings[currentIdx]; if (!h) return;
-  const r = await fetch('/api/servers/' + h.id + '/network', { headers: { 'x-auth-token': token } });
+async function loadNetwork(idArg) {
+  const id = idArg || currentServerId; if (!id) return;
+  const r = await fetch('/api/servers/' + id + '/network', { headers: { 'x-auth-token': token } });
   const j = await r.json();
   document.getElementById('netHost').textContent = j.host;
   document.getElementById('netPort').textContent = j.port;
   document.getElementById('netProto').textContent = j.protocol;
 }
 
-async function refreshFiles() {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/files', { headers: { 'x-auth-token': token } });
+async function refreshFiles(idArg) {
+  const id = idArg || currentServerId;
+  const r = await fetch('/api/servers/' + id + '/files', { headers: { 'x-auth-token': token } });
   const files = await r.json();
   const tb = document.getElementById('fileBody');
   if (!files.length) { tb.innerHTML = '<tr><td colspan="2" style="text-align:center;color:#6e7681;padding:20px;">Empty</td></tr>'; return; }
@@ -1320,62 +1618,62 @@ async function renameSelectedFile() {
   if (m) m.classList.remove('show');
   if (!selFile) return;
   const n = prompt('Tên mới:', selFile); if (!n || n === selFile) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/rename', {
+  const id = currentServerId;
+  await fetch('/api/servers/' + id + '/rename', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
     body: JSON.stringify({ from: selFile, to: n }),
   });
-  refreshFiles(); toast('Đã đổi tên', 'ok');
+  refreshFiles(id); toast('Đã đổi tên', 'ok');
 }
 async function deleteSelectedFile() {
   const m = document.getElementById('fileMenu');
   if (m) m.classList.remove('show');
   if (!selFile || !confirm('Xóa ' + selFile + '?')) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/files/' + selFile, { method: 'DELETE', headers: { 'x-auth-token': token } });
-  refreshFiles(); toast('Đã xóa', 'ok');
+  const id = currentServerId;
+  await fetch('/api/servers/' + id + '/files/' + selFile, { method: 'DELETE', headers: { 'x-auth-token': token } });
+  refreshFiles(id); toast('Đã xóa', 'ok');
 }
 async function unzipSelectedFile() {
   const m = document.getElementById('fileMenu');
   if (m) m.classList.remove('show');
   if (!selFile) return;
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/unzip/' + selFile, { method: 'POST', headers: { 'x-auth-token': token } });
+  const id = currentServerId;
+  const r = await fetch('/api/servers/' + id + '/unzip/' + selFile, { method: 'POST', headers: { 'x-auth-token': token } });
   const j = await r.json();
   if (!r.ok) return toast(j.error, 'err');
-  refreshFiles(); toast('Đã giải nén ' + j.count + ' file', 'ok');
+  refreshFiles(id); toast('Đã giải nén ' + j.count + ' file', 'ok');
 }
 
 async function mkDir() {
   const n = prompt('Tên thư mục:'); if (!n) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/mkdir', {
+  const id = currentServerId;
+  await fetch('/api/servers/' + id + '/mkdir', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
     body: JSON.stringify({ name: n }),
   });
-  refreshFiles(); toast('Đã tạo thư mục', 'ok');
+  refreshFiles(id); toast('Đã tạo thư mục', 'ok');
 }
 async function newFile() {
   const n = prompt('Tên file (vd: main.py):'); if (!n) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/files/' + n, {
+  const id = currentServerId;
+  await fetch('/api/servers/' + id + '/files/' + n, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
     body: JSON.stringify({ content: '' }),
   });
-  refreshFiles(); toast('Đã tạo ' + n, 'ok');
+  refreshFiles(id); toast('Đã tạo ' + n, 'ok');
 }
 async function onUpload(e) {
   const f = e.target.files[0]; if (!f) return;
-  const h = state.hostings[currentIdx];
+  const id = currentServerId;
   const fd = new FormData(); fd.append('file', f);
-  const r = await fetch('/api/servers/' + h.id + '/upload', { method: 'POST', headers: { 'x-auth-token': token }, body: fd });
+  const r = await fetch('/api/servers/' + id + '/upload', { method: 'POST', headers: { 'x-auth-token': token }, body: fd });
   if (!r.ok) return toast('Upload fail', 'err');
-  refreshFiles(); toast('Uploaded: ' + f.name, 'ok');
+  refreshFiles(id); toast('Uploaded: ' + f.name, 'ok');
   e.target.value = '';
 }
 async function openEdit(name) {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/files/' + name, { headers: { 'x-auth-token': token } });
+  const id = currentServerId;
+  const r = await fetch('/api/servers/' + id + '/files/' + name, { headers: { 'x-auth-token': token } });
   if (!r.ok) return toast('Lỗi đọc file', 'err');
   editingFileName = name;
   document.getElementById('editorName').textContent = name;
@@ -1385,8 +1683,8 @@ async function openEdit(name) {
 function closeEditor() { document.getElementById('editor').classList.remove('show'); editingFileName = null; }
 async function saveFile() {
   if (!editingFileName) return;
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/files/' + editingFileName, {
+  const id = currentServerId;
+  await fetch('/api/servers/' + id + '/files/' + editingFileName, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
     body: JSON.stringify({ content: document.getElementById('codeArea').value }),
   });
@@ -1394,28 +1692,28 @@ async function saveFile() {
 }
 
 async function loadBackups() {
-  const h = state.hostings[currentIdx]; if (!h) return;
-  const r = await fetch('/api/servers/' + h.id + '/backups', { headers: { 'x-auth-token': token } });
+  const id = currentServerId; if (!id) return;
+  const r = await fetch('/api/servers/' + id + '/backups', { headers: { 'x-auth-token': token } });
   const list = await r.json();
   const el = document.getElementById('backupList');
   if (!list.length) { el.innerHTML = '<p class="muted">Chưa có backup.</p>'; return; }
   el.innerHTML = list.map(b => '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid #2a3441;border-radius:10px;margin-bottom:8px;"><div><strong>' + b.name + '</strong> <span class="muted">(' + (b.size/1024).toFixed(1) + ' KB)</span></div><div style="display:flex;gap:6px;"><button onclick="restoreB(\\'' + b.name + '\\')">Restore</button><button class="red" onclick="deleteB(\\'' + b.name + '\\')">Delete</button></div></div>').join('');
 }
 async function makeBackup() {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/backups', { method: 'POST', headers: { 'x-auth-token': token } });
+  const id = currentServerId;
+  const r = await fetch('/api/servers/' + id + '/backups', { method: 'POST', headers: { 'x-auth-token': token } });
   const j = await r.json();
   if (!r.ok) return toast(j.error, 'err');
   toast('Backup xong: ' + j.name, 'ok'); loadBackups();
 }
 async function restoreB(name) {
-  const h = state.hostings[currentIdx];
-  const r = await fetch('/api/servers/' + h.id + '/backups/' + name + '/restore', { method: 'POST', headers: { 'x-auth-token': token } });
+  const id = currentServerId;
+  const r = await fetch('/api/servers/' + id + '/backups/' + name + '/restore', { method: 'POST', headers: { 'x-auth-token': token } });
   if (r.ok) toast('Đã restore', 'ok'); else toast('Lỗi restore', 'err');
 }
 async function deleteB(name) {
-  const h = state.hostings[currentIdx];
-  await fetch('/api/servers/' + h.id + '/backups/' + name, { method: 'DELETE', headers: { 'x-auth-token': token } });
+  const id = currentServerId;
+  await fetch('/api/servers/' + id + '/backups/' + name, { method: 'DELETE', headers: { 'x-auth-token': token } });
   loadBackups();
 }
 
@@ -1425,8 +1723,8 @@ function onCmd(e) {
   const cmd = inp.value.trim(); if (!cmd) return;
   inp.value = '';
   if (cmd === 'clear') { document.getElementById('term').innerHTML = ''; return; }
-  const h = state.hostings[currentIdx];
-  fetch('/api/servers/' + h.id + '/stdin', {
+  const id = currentServerId;
+  fetch('/api/servers/' + id + '/stdin', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
     body: JSON.stringify({ line: cmd }),
   });
