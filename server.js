@@ -1075,8 +1075,8 @@ const ADMIN_HTML = `<!DOCTYPE html>
   .stat{background:rgba(10,15,23,0.8);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;}
   .stat .lbl{color:#8b949e;font-size:11px;text-transform:uppercase;letter-spacing:0.6px;font-weight:600;}
   .stat .val{color:#fff;font-weight:800;font-size:22px;margin-top:6px;}
-  .row{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border:1px solid rgba(255,255,255,0.08);border-radius:12px;margin-bottom:8px;background:rgba(10,15,23,0.6);}
-  .row:hover{border-color:rgba(251,191,36,0.35);}
+  .row{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border:1px solid rgba(255,255,255,0.08);border-radius:12px;margin-bottom:8px;background:rgba(10,15,23,0.6);cursor:pointer;transition:.15s;}
+  .row:hover{border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.06);}
   .btn{padding:7px 12px;border-radius:8px;border:none;font-weight:600;font-size:12px;cursor:pointer;color:#fff;transition:.15s;}
   .btn:hover{filter:brightness(1.15);}
   .btn.blue{background:#1f6feb;}
@@ -1098,6 +1098,14 @@ const ADMIN_HTML = `<!DOCTYPE html>
   .toast{position:fixed;bottom:24px;right:24px;background:#121922;border:1px solid #2a3441;border-left:4px solid #58a6ff;padding:14px 20px;border-radius:10px;display:none;z-index:9999;color:#fff;font-size:13px;}
   .toast.show{display:block;}
   .toast.ok{border-left-color:#3fb950;} .toast.err{border-left-color:#f85149;}
+
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,0.78);backdrop-filter:blur(6px);display:none;justify-content:center;align-items:center;z-index:1000;padding:14px;}
+  .modal.show{display:flex;}
+  .modal-box{background:#0a0f17;border:1px solid rgba(255,255,255,0.1);border-radius:18px;width:100%;max-width:860px;max-height:88vh;overflow-y:auto;padding:24px;box-shadow:0 30px 80px rgba(0,0,0,0.8);}
+  .modal-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:10px;flex-wrap:wrap;}
+  .modal-header h3{font-size:19px;font-weight:800;color:#fbbf24;}
+  .close-btn{background:#21262d;color:#fff;border:1px solid rgba(255,255,255,0.15);padding:8px 14px;border-radius:8px;cursor:pointer;font-weight:600;font-size:13px;}
+  .close-btn:hover{background:#30363d;}
 </style>
 </head>
 <body>
@@ -1111,6 +1119,17 @@ const ADMIN_HTML = `<!DOCTYPE html>
   </div>
   <div id="content"><p class="muted">Đang tải dữ liệu...</p></div>
 </div>
+
+<div class="modal" id="userModal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <h3 id="umTitle">Server của tài khoản</h3>
+      <button class="close-btn" onclick="closeUserModal()">Đóng</button>
+    </div>
+    <div id="umContent"></div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -1140,13 +1159,14 @@ async function loadAll() {
 
 function render(j) {
   const usersHtml = j.users.length ? j.users.map(u =>
-    '<div class="row">' +
+    '<div class="row" onclick="viewUserServers(\\'' + u.username + '\\')">' +
       '<div><strong>' + u.username + '</strong>' + (u.isAdmin ? '<span class="badge admin">ADMIN</span>' : '') +
       ' <span class="muted">· ' + u.coins + ' xu · ' + u.servers + ' server</span></div>' +
-      '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;" onclick="event.stopPropagation()">' +
         '<button class="btn amber" onclick="addCoins(\\'' + u.username + '\\', 10)">+10 xu</button>' +
         '<button class="btn amber" onclick="addCoins(\\'' + u.username + '\\', 50)">+50 xu</button>' +
         '<button class="btn gray" onclick="addCoins(\\'' + u.username + '\\', 100)">+100 xu</button>' +
+        '<button class="btn blue" onclick="viewUserServers(\\'' + u.username + '\\')">Xem server</button>' +
         '<button class="btn red" onclick="delUser(\\'' + u.username + '\\')">Xóa user</button>' +
       '</div>' +
     '</div>'
@@ -1175,8 +1195,43 @@ function render(j) {
       '<div class="stat"><div class="lbl">Đang chạy</div><div class="val" style="color:#3fb950;">' + j.totalRunning + '</div></div>' +
       '<div class="stat"><div class="lbl">Tổng xu</div><div class="val" style="color:#fbbf24;">' + j.totalCoins + '</div></div>' +
     '</div></div>' +
-    '<div class="card"><h2>👤 Danh sách người dùng</h2>' + usersHtml + '</div>' +
+    '<div class="card"><h2>👤 Danh sách người dùng <span class="muted" style="font-weight:400;">(bấm vào tài khoản để xem server)</span></h2>' + usersHtml + '</div>' +
     '<div class="card"><h2>🖥️ Tất cả server (' + j.servers.length + ')</h2>' + srvsHtml + '</div>';
+}
+
+function viewUserServers(username) {
+  const u = (state.users || []).find(x => x.username === username);
+  const servers = (state.servers || []).filter(s => s.owner === username);
+  document.getElementById('umTitle').textContent = '🖥️ Server của ' + username + ' (' + servers.length + ')';
+  let html = '';
+  if (u) {
+    html += '<div class="muted" style="margin-bottom:14px;">Tổng xu: <b style="color:#fbbf24;">' + u.coins + '</b> · Tổng server: <b>' + u.servers + '</b>' + (u.isAdmin ? ' · <span class="badge admin">ADMIN</span>' : '') + '</div>';
+  }
+  if (!servers.length) {
+    html += '<p class="muted">Tài khoản này chưa có server nào.</p>';
+  } else {
+    html += servers.map(s =>
+      '<div class="srv-card">' +
+        '<div class="srv-top">' +
+          '<div class="srv-name"><span class="dot ' + (s.isRunning?'on':'off') + '"></span>' + s.name + ' <span class="muted">(' + s.language + ')</span></div>' +
+          '<div class="badge ' + (s.isRunning?'on':'off') + '">' + (s.isRunning?'ONLINE':'OFFLINE') + '</div>' +
+        '</div>' +
+        '<div class="muted">ID: ' + s.id + ' · CPU ' + s.cpu + '% · RAM ' + s.memory + ' · Disk ' + s.storage + ' · Gói ' + s.plan + ' xu</div>' +
+        '<div class="muted" style="margin-top:6px;">⏳ Hạn: ' + new Date(s.expiresAt).toLocaleString('vi-VN') + '</div>' +
+        '<div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<button class="btn blue" onclick="ctrl(\\'' + s.id + '\\', \\'start\\')">▶ Start</button>' +
+          '<button class="btn red" onclick="ctrl(\\'' + s.id + '\\', \\'stop\\')">⏹ Stop</button>' +
+          '<button class="btn gray" onclick="delServer(\\'' + s.id + '\\')">🗑 Xóa server</button>' +
+        '</div>' +
+      '</div>'
+    ).join('');
+  }
+  document.getElementById('umContent').innerHTML = html;
+  document.getElementById('userModal').classList.add('show');
+}
+
+function closeUserModal() {
+  document.getElementById('userModal').classList.remove('show');
 }
 
 async function addCoins(uname, amount) {
@@ -1190,13 +1245,13 @@ async function delUser(uname) {
 }
 async function delServer(id) {
   if (!confirm('Xóa server ' + id + '?')) return;
-  try { await api('/api/admin/servers/' + id, { method: 'DELETE' }); toast('Đã xóa server ' + id, 'ok'); loadAll(); }
+  try { await api('/api/admin/servers/' + id, { method: 'DELETE' }); toast('Đã xóa server ' + id, 'ok'); loadAll(); closeUserModal(); }
   catch (e) { toast(e.message, 'err'); }
 }
 async function ctrl(id, action) {
   try {
     await api('/api/servers/' + id + '/' + action, { method: 'POST', body: JSON.stringify({ language: 'python', memoryMB: 256, cpu: 30 }) });
-    toast('Đã ' + action + ' server ' + id, 'ok'); loadAll();
+    toast('Đã ' + action + ' server ' + id, 'ok'); loadAll(); closeUserModal();
   } catch (e) { toast(e.message, 'err'); }
 }
 
