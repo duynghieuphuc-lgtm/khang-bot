@@ -593,7 +593,7 @@ const HTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Nebula Cloud — Python & Node Hosting</title>
+<title>Duy Phúc Hosting — Python & Node Cloud</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -781,8 +781,8 @@ const HTML = `<!DOCTYPE html>
 
 <div id="authScreen" class="auth-screen">
   <div class="auth-card">
-    <div class="auth-logo">🌌</div>
-    <h1 id="authTitle">Chào mừng trở lại</h1>
+    <div class="auth-logo">⚡</div>
+    <h1 id="authTitle">Chào mừng đến Duy Phúc Hosting</h1>
     <p class="sub" id="authSub">Đăng nhập để quản lý cloud server của bạn.</p>
     <input id="authUser" placeholder="Tên đăng nhập" autocomplete="username">
     <input id="authPass" type="password" placeholder="Mật khẩu" autocomplete="current-password">
@@ -793,7 +793,7 @@ const HTML = `<!DOCTYPE html>
 
 <div id="app" class="app hidden">
   <aside class="sidebar">
-    <div class="brand"><div class="brand-ico">🌌</div><span>Nebula Cloud</span></div>
+    <div class="brand"><div class="brand-ico">⚡</div><span>Duy Phúc Hosting</span></div>
     <div class="nav-item active" onclick="showPage('dashboard')">📊 <span class="label">Dashboard</span></div>
     <div class="nav-item" onclick="showPage('servers')">🖥️ <span class="label">Servers</span></div>
     <div class="nav-item" onclick="showPage('coins')">💎 <span class="label">Coins</span></div>
@@ -914,7 +914,7 @@ let claimTimer = null;
 
 function toggleAuth() {
   authMode = authMode === 'login' ? 'register' : 'login';
-  document.getElementById('authTitle').textContent = authMode === 'login' ? 'Chào mừng trở lại' : 'Tạo tài khoản mới';
+  document.getElementById('authTitle').textContent = authMode === 'login' ? 'Chào mừng đến Duy Phúc Hosting' : 'Tạo tài khoản mới';
   document.getElementById('authSub').textContent = authMode === 'login' ? 'Đăng nhập để quản lý cloud server của bạn.' : 'Đăng ký miễn phí, bắt đầu ngay.';
   document.getElementById('authBtn').textContent = authMode === 'login' ? 'Đăng nhập' : 'Đăng ký';
   document.getElementById('authSwitch').textContent = authMode === 'login' ? 'Đăng ký ngay' : 'Đăng nhập';
@@ -1077,7 +1077,6 @@ async function buy(price) {
   const id = 'srv_' + Math.random().toString(36).substr(2, 6);
   const entry = selectedLang === 'python' ? 'main.py' : 'index.js';
 
-  // KHÔNG TẠO FILE MẪU — server trống hoàn toàn
   const now = Date.now();
   state.coins -= price;
   state.hostings.unshift({
@@ -1462,7 +1461,7 @@ function toast(msg, type) {
 </html>`;
 
 server.listen(PORT, () => {
-  console.log(`\n✅ NEBULA CLOUD — http://localhost:${PORT}`);
+  console.log(`\n⚡ DUY PHÚC HOSTING — http://localhost:${PORT}`);
   console.log(`   Python: ${PY || '❌ NOT FOUND'} | Node: ${NODE_BIN} | Docker: ${DOCKER}`);
   console.log(`   Servers: ${SERVERS_DIR}\n`);
   if (!PY) console.log('⚠️  Không tìm thấy Python. Cài Python 3 rồi chạy lại.\n');
