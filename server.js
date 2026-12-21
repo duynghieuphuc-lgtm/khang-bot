@@ -21,11 +21,19 @@ const BACKUPS_DIR = path.join(ROOT, 'backups');
 const DATA_DIR = path.join(ROOT, 'data');
 [SERVERS_DIR, BACKUPS_DIR, DATA_DIR].forEach(d => fs.mkdirSync(d, { recursive: true }));
 
-// ===== CẤU HÌNH NHẬN XU =====
-const SERVER_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 ngày
-const COIN_COOLDOWN_MS = 10 * 1000;             // 10 giây mỗi lần nhặt
-const COIN_PER_CLAIM = 1;                       // mỗi lần 1 xu
-const COIN_MAX_PER_DAY = 10;                    // tối đa 10 xu/ngày
+// ===== CẤU HÌNH =====
+const SERVER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const COIN_COOLDOWN_MS = 10 * 1000;
+const COIN_PER_CLAIM = 1;
+const COIN_MAX_PER_DAY = 10;
+
+const PLANS = {
+  10:  { name: 'Cơ Bản',   cpu: 30,  memory: '256 MiB', storage: '1 GiB',  memoryMB: 256,  storageMB: 1024 },
+  20:  { name: 'Nhân Đôi', cpu: 60,  memory: '512 MiB', storage: '2 GiB',  memoryMB: 512,  storageMB: 2048 },
+  40:  { name: 'Nâng Cao', cpu: 100, memory: '1 GiB',   storage: '5 GiB',  memoryMB: 1024, storageMB: 5120 },
+  80:  { name: 'Pro',      cpu: 150, memory: '2 GiB',   storage: '10 GiB', memoryMB: 2048, storageMB: 10240 },
+  160: { name: 'Ultra',    cpu: 200, memory: '4 GiB',   storage: '20 GiB', memoryMB: 4096, storageMB: 20480 }
+};
 
 function detectPython() {
   const candidates = process.platform === 'win32'
@@ -84,7 +92,6 @@ function loadUsers() {
   } catch { return {}; }
 }
 function saveUsers(u) { fs.writeFileSync(USERS_FILE, JSON.stringify(u, null, 2)); }
-
 function loadSessions() {
   try {
     const data = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
@@ -92,7 +99,6 @@ function loadSessions() {
   } catch { return {}; }
 }
 function saveSessions(s) { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2)); }
-
 function hashPw(pw, salt) { return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex'); }
 function makeToken() { return crypto.randomBytes(32).toString('hex'); }
 const TOKENS = new Map(Object.entries(loadSessions()));
@@ -119,11 +125,7 @@ app.post('/api/auth/register', (req, res) => {
   const salt = crypto.randomBytes(8).toString('hex');
   users[username] = {
     salt, pw: hashPw(password, salt),
-    coins: 0,
-    coinsToday: 0,
-    lastCoinAt: 0,
-    lastClaim: null,
-    hostings: []
+    coins: 0, coinsToday: 0, lastCoinAt: 0, lastClaim: null, hostings: []
   };
   saveUsers(users);
   const token = makeToken();
@@ -153,7 +155,8 @@ app.get('/api/auth/me', authReq, (req, res) => {
     coinsToday: u.coinsToday || 0,
     lastCoinAt: u.lastCoinAt || 0,
     lastClaim: u.lastClaim,
-    hostings: u.hostings || []
+    hostings: u.hostings || [],
+    plans: PLANS
   });
 });
 
@@ -163,44 +166,23 @@ app.post('/api/auth/logout', authReq, (req, res) => {
   res.json({ ok: true });
 });
 
-// ===== NHẬN XU: MỖI LẦN 1 XU, ĐỢI 10 GIÂY =====
 app.post('/api/auth/claim', authReq, (req, res) => {
   const users = loadUsers();
   const u = users[req.user];
   const today = todayStr();
   const now = Date.now();
-
-  // Reset ngày mới
-  if (u.lastClaim !== today) {
-    u.lastClaim = today;
-    u.coinsToday = 0;
-  }
-
-  if ((u.coinsToday || 0) >= COIN_MAX_PER_DAY) {
+  if (u.lastClaim !== today) { u.lastClaim = today; u.coinsToday = 0; }
+  if ((u.coinsToday || 0) >= COIN_MAX_PER_DAY)
     return res.status(400).json({ error: 'max_today', message: 'Hôm nay đã nhặt đủ 10 xu. Mai quay lại nhé!' });
-  }
-
   const waitMs = COIN_COOLDOWN_MS - (now - (u.lastCoinAt || 0));
-  if (waitMs > 0) {
-    return res.status(429).json({
-      error: 'cooldown',
-      waitMs,
-      message: `Đợi ${Math.ceil(waitMs/1000)} giây nữa mới nhặt tiếp!`
-    });
-  }
+  if (waitMs > 0)
+    return res.status(429).json({ error: 'cooldown', waitMs, message: `Đợi ${Math.ceil(waitMs/1000)} giây nữa mới nhặt tiếp!` });
 
   u.coins += COIN_PER_CLAIM;
   u.coinsToday = (u.coinsToday || 0) + COIN_PER_CLAIM;
   u.lastCoinAt = now;
   saveUsers(users);
-
-  res.json({
-    coins: u.coins,
-    coinsToday: u.coinsToday,
-    lastCoinAt: u.lastCoinAt,
-    maxToday: COIN_MAX_PER_DAY,
-    cooldownMs: COIN_COOLDOWN_MS
-  });
+  res.json({ coins: u.coins, coinsToday: u.coinsToday, lastCoinAt: u.lastCoinAt, maxToday: COIN_MAX_PER_DAY, cooldownMs: COIN_COOLDOWN_MS });
 });
 
 app.post('/api/auth/save', authReq, (req, res) => {
@@ -288,7 +270,7 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
   const lang = req.body.language || 'python';
   const entry = lang === 'python' ? 'main.py' : (req.body.entry || 'index.js');
   const mem = req.body.memoryMB || 256;
-  const cpu = req.body.cpu || 0.3;
+  const cpu = req.body.cpu || 30;
   const entryPath = path.join(dir, entry);
   if (!fs.existsSync(entryPath)) return res.status(400).json({ error: `Không tìm thấy file ${entry}` });
 
@@ -298,7 +280,7 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
     containerId = 'wb_' + id + '_' + Date.now();
     proc = spawn('docker', [
       'run', '--rm', '-i', '--name', containerId,
-      '--memory', `${mem}m`, '--cpus', String(cpu),
+      '--memory', `${mem}m`, '--cpus', String((cpu / 100).toFixed(2)),
       '-v', `${dir}:/app`, '-w', '/app',
       'python:3.11-slim', 'python', '-u', entry,
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -312,10 +294,7 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
     });
   }
 
-  const rec = {
-    proc, startedAt: Date.now(), wsClients: new Set(), logBuffer: [],
-    docker, containerId, memoryLimit: mem, cpuLimit: cpu, dir, lang, entry,
-  };
+  const rec = { proc, startedAt: Date.now(), wsClients: new Set(), logBuffer: [], docker, containerId, memoryLimit: mem, cpuLimit: cpu, dir, lang, entry };
   running.set(id, rec);
 
   const emit = (stream, text) => {
@@ -680,12 +659,13 @@ const HTML = `<!DOCTYPE html>
     border-radius:16px;padding:22px;box-shadow:0 8px 28px rgba(0,0,0,0.35);}
   .card h2{font-size:16px;font-weight:700;margin-bottom:14px;display:flex;align-items:center;gap:8px;}
   .muted{color:var(--muted);font-size:13px;}
+  .plan-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;}
   .plan-box{background:rgba(13,17,23,0.7);border:1px solid var(--border);border-radius:14px;
-    padding:18px;margin-bottom:12px;transition:.2s;}
+    padding:18px;transition:.2s;display:flex;flex-direction:column;}
   .plan-box:hover{border-color:var(--border-hi);transform:translateY(-2px);}
   .plan-box h3{font-size:15px;font-weight:700;margin-bottom:6px;}
   .plan-box .price{color:var(--amber);font-weight:800;font-size:20px;margin:10px 0 12px;}
-  .plan-box button{width:100%;}
+  .plan-box button{width:100%;margin-top:auto;}
 
   .srv-card{background:rgba(13,17,23,0.65);border:1px solid var(--border);border-radius:14px;
     padding:18px 20px;margin-bottom:12px;cursor:pointer;transition:.2s;}
@@ -911,7 +891,7 @@ const HTML = `<!DOCTYPE html>
 <script>
 let token = localStorage.getItem('wb_token') || null;
 let authMode = 'login';
-let state = { coins: 0, hostings: [], coinsToday: 0, lastCoinAt: 0 };
+let state = { coins: 0, hostings: [], coinsToday: 0, lastCoinAt: 0, plans: {} };
 let currentIdx = -1;
 let selectedLang = 'python';
 let ws = null, uptimeTimer = null, wsReconnectTimer = null, wsPingTimer = null;
@@ -957,6 +937,7 @@ async function loadMe() {
   state.hostings = j.hostings || [];
   state.coinsToday = j.coinsToday || 0;
   state.lastCoinAt = j.lastCoinAt || 0;
+  state.plans = j.plans || {};
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
   document.getElementById('avatar').textContent = j.username[0].toUpperCase();
   return true;
@@ -967,6 +948,17 @@ function logout() {
   token = null; localStorage.removeItem('wb_token');
   document.getElementById('app').classList.add('hidden');
   document.getElementById('authScreen').classList.remove('hidden');
+}
+
+function planCardsHTML() {
+  return Object.entries(state.plans).map(([price, p]) =>
+    '<div class="plan-box">' +
+      '<h3>' + p.name + '</h3>' +
+      '<div class="muted">CPU ' + p.cpu + '% · RAM ' + p.memory + ' · Disk ' + p.storage + ' · Hạn 7 ngày</div>' +
+      '<div class="price">' + price + ' xu</div>' +
+      '<button onclick="buy(' + price + ')" id="buy' + price + '">Mua ngay</button>' +
+    '</div>'
+  ).join('');
 }
 
 function showPage(p) {
@@ -987,10 +979,8 @@ function showPage(p) {
       '<div style="display:flex;gap:10px;margin-bottom:16px;">' +
       '<div class="lang-opt" data-lang="python" onclick="pickLang(\\'python\\')" style="flex:1;padding:12px;border:1px solid #58a6ff;background:rgba(88,166,255,0.12);border-radius:10px;cursor:pointer;text-align:center;color:#58a6ff;font-weight:700;">🐍 Python</div>' +
       '<div class="lang-opt" data-lang="node" onclick="pickLang(\\'node\\')" style="flex:1;padding:12px;border:1px solid rgba(240,246,252,0.1);background:rgba(13,17,23,0.6);border-radius:10px;cursor:pointer;text-align:center;color:#8b949e;font-weight:700;">🟩 Node.js</div></div>' +
-      '<div class="grid-2">' +
-      '<div class="plan-box"><h3>Gói Cơ Bản</h3><div class="muted">CPU 30% · RAM 256MB · Disk 1GB · Hạn 7 ngày</div><div class="price">10 xu</div><button onclick="buy(10)" id="buy10">Mua ngay</button></div>' +
-      '<div class="plan-box"><h3>Gói Nhân Đôi</h3><div class="muted">CPU 60% · RAM 512MB · Disk 2GB · Hạn 7 ngày</div><div class="price">20 xu</div><button onclick="buy(20)" id="buy20">Mua ngay</button></div>' +
-      '</div><p class="muted" style="margin-top:14px;">⏳ Sau 7 ngày: nếu tài khoản còn đủ xu, server tự động gia hạn. Nếu không đủ xu, server sẽ tự động bị xóa.</p></div>';
+      '<div class="plan-grid">' + planCardsHTML() + '</div>' +
+      '<p class="muted" style="margin-top:14px;">⏳ Sau 7 ngày: nếu tài khoản còn đủ xu, server tự động gia hạn. Nếu không đủ xu, server sẽ tự động bị xóa.</p></div>';
     renderServers();
     refreshBuyButtons();
     updateClaimUI();
@@ -1017,42 +1007,30 @@ function pickLang(lang) {
 }
 
 function refreshBuyButtons() {
-  const b10 = document.getElementById('buy10'), b20 = document.getElementById('buy20');
-  if (b10) b10.disabled = state.coins < 10;
-  if (b20) b20.disabled = state.coins < 20;
+  Object.keys(state.plans).forEach(price => {
+    const btn = document.getElementById('buy' + price);
+    if (btn) btn.disabled = state.coins < Number(price);
+  });
 }
 
-// ===== UI NÚT NHẶT XU =====
 function updateClaimUI() {
   const now = Date.now();
   const remaining = Math.max(0, 10 * 1000 - (now - state.lastCoinAt));
-  const today = new Date().toISOString().slice(0,10);
   const maxed = (state.coinsToday || 0) >= 10;
 
   const btn = document.getElementById('claimBtn') || document.getElementById('claimBtn2');
   const info = document.getElementById('claimInfo') || document.getElementById('claimInfo2');
 
   if (btn) {
-    if (maxed) {
-      btn.disabled = true;
-      btn.textContent = '✅ Đã đủ 10 xu hôm nay';
-    } else if (remaining > 0) {
-      btn.disabled = true;
-      btn.textContent = '⏳ ' + Math.ceil(remaining / 1000) + 's...';
-    } else {
-      btn.disabled = false;
-      btn.textContent = 'Nhặt 1 xu';
-    }
+    if (maxed) { btn.disabled = true; btn.textContent = '✅ Đã đủ 10 xu hôm nay'; }
+    else if (remaining > 0) { btn.disabled = true; btn.textContent = '⏳ ' + Math.ceil(remaining / 1000) + 's...'; }
+    else { btn.disabled = false; btn.textContent = 'Nhặt 1 xu'; }
   }
-  if (info) {
-    info.textContent = 'Hôm nay: ' + (state.coinsToday || 0) + '/10 xu';
-  }
+  if (info) info.textContent = 'Hôm nay: ' + (state.coinsToday || 0) + '/10 xu';
 
   if (claimTimer) clearInterval(claimTimer);
   if (!maxed && remaining > 0) {
-    claimTimer = setInterval(() => {
-      updateClaimUI();
-    }, 250);
+    claimTimer = setInterval(() => { updateClaimUI(); }, 250);
   }
 }
 
@@ -1079,9 +1057,9 @@ async function claim() {
 
 async function buy(price) {
   if (state.coins < price) return toast('Không đủ xu', 'err');
-  const specs = price === 10
-    ? { cpu: 30, memory: '256 MiB', storage: '1 GiB', memoryMB: 256 }
-    : { cpu: 60, memory: '512 MiB', storage: '2 GiB', memoryMB: 512 };
+  const p = state.plans[price] || state.plans[String(price)];
+  if (!p) return toast('Gói không tồn tại', 'err');
+
   const id = 'srv_' + Math.random().toString(36).substr(2, 6);
   const entry = selectedLang === 'python' ? 'main.py' : 'index.js';
   const starter = selectedLang === 'python'
@@ -1092,13 +1070,14 @@ async function buy(price) {
     body: JSON.stringify({ content: starter }),
   });
   if (!r.ok) return toast('Tạo server fail', 'err');
+
   state.coins -= price;
   const now = Date.now();
   state.hostings.unshift({
-    id, language: selectedLang, plan: price, cpu: specs.cpu, memory: specs.memory, storage: specs.storage,
-    memoryMB: specs.memoryMB, entry, isRunning: false,
-    createdAt: now, expiresAt: now + 7*24*60*60*1000,
-    name: (selectedLang === 'python' ? 'Python' : 'Node') + ' Server #' + (state.hostings.length + 1),
+    id, language: selectedLang, plan: price,
+    cpu: p.cpu, memory: p.memory, storage: p.storage, memoryMB: p.memoryMB,
+    entry, isRunning: false, createdAt: now, expiresAt: now + 7*24*60*60*1000,
+    name: (selectedLang === 'python' ? 'Python' : 'Node') + ' - ' + p.name,
   });
   await fetch('/api/auth/save', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
@@ -1107,7 +1086,7 @@ async function buy(price) {
   document.getElementById('coinDisplay').textContent = state.coins + ' xu';
   renderServers();
   refreshBuyButtons();
-  toast('Mua server thành công! Hạn 7 ngày 🚀', 'ok');
+  toast('Mua gói ' + p.name + ' thành công! Hạn 7 ngày 🚀', 'ok');
 }
 
 function timeLeftText(expiresAt) {
@@ -1146,12 +1125,13 @@ function srvCardHTML(h, i) {
   const on = h.isRunning;
   const exp = timeLeftText(h.expiresAt);
   const eCls = expiryClass(h.expiresAt);
+  const pname = (state.plans[h.plan] && state.plans[h.plan].name) || (h.plan + ' xu');
   return '<div class="srv-card">' +
     '<div class="srv-top">' +
       '<div class="srv-name"><span class="dot ' + (on?'on':'off') + '"></span>' + (h.name || 'Server') + ' <span class="muted" style="font-weight:400;">(' + h.language + ')</span></div>' +
       '<div class="badge ' + (on?'on':'off') + '">' + (on?'ONLINE':'OFFLINE') + '</div>' +
     '</div>' +
-    '<div class="srv-meta">ID: ' + h.id + ' · RAM ' + h.memory + ' · Disk ' + h.storage + ' · Gói ' + h.plan + ' xu</div>' +
+    '<div class="srv-meta">ID: ' + h.id + ' · CPU ' + h.cpu + '% · RAM ' + h.memory + ' · Disk ' + h.storage + ' · Gói ' + pname + '</div>' +
     '<div class="srv-expiry ' + eCls + '">⏳ ' + exp + ' · tự gia hạn -' + h.plan + ' xu nếu đủ</div>' +
   '</div>';
 }
@@ -1244,7 +1224,7 @@ async function startServer() {
   const h = state.hostings[currentIdx];
   const r = await fetch('/api/servers/' + h.id + '/start', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-auth-token': token },
-    body: JSON.stringify({ language: h.language, memoryMB: h.memoryMB, cpu: h.cpu / 100 }),
+    body: JSON.stringify({ language: h.language, memoryMB: h.memoryMB, cpu: h.cpu }),
   });
   const j = await r.json();
   if (!r.ok) return toast(j.error || 'Start failed', 'err');
