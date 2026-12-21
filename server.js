@@ -47,6 +47,32 @@ console.log(`Python: ${PY || '❌ NOT FOUND'} | Node: ${NODE_BIN} | Docker: ${DO
 app.use(express.json({ limit: '100mb' }));
 
 // ============================================================
+//  PING / KEEP-ALIVE (giữ web Render không ngủ)
+// ============================================================
+app.get('/api/ping', (req, res) => {
+  res.json({
+    ok: true,
+    time: Date.now(),
+    uptime: Math.floor(process.uptime()),
+    serversRunning: Array.from(running.keys()).length,
+  });
+});
+
+// Self-ping nếu chạy trên Render
+if (process.env.RENDER || process.env.RENDER_EXTERNAL_URL) {
+  const SELF_URL = process.env.RENDER_EXTERNAL_URL || `https://khang-bot.onrender.com`;
+  const INTERVAL = 10 * 60 * 1000;
+  setInterval(async () => {
+    try {
+      const r = await fetch(SELF_URL + '/api/ping');
+      console.log(`[KEEP-ALIVE] ping -> ${r.status} | ${new Date().toLocaleTimeString()}`);
+    } catch (e) {
+      console.log('[KEEP-ALIVE] lỗi ping:', e.message);
+    }
+  }, INTERVAL);
+}
+
+// ============================================================
 //  STORAGE
 // ============================================================
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
@@ -224,7 +250,9 @@ app.post('/api/servers/:id/start', authReq, (req, res) => {
     containerId,
     memoryLimit: mem,
     cpuLimit: cpu,
-    dir
+    dir,
+    lang,
+    entry,
   };
   running.set(id, rec);
 
@@ -439,7 +467,7 @@ app.get('/api/servers/:id/network', authReq, (req, res) => {
 });
 
 // ============================================================
-//  WEBSOCKET (KEEP-ALIVE + LOG BUFFER + RETRY)
+//  WEBSOCKET
 // ============================================================
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url, 'http://x');
@@ -930,7 +958,6 @@ function switchTab(t) {
   if (t === 'network') loadNetwork();
 }
 
-// WEBSOCKET REALTIME + RETRY + PING
 function connectWS(id) {
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
   if (wsPingTimer) clearInterval(wsPingTimer);
